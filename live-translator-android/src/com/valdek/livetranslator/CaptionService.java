@@ -82,7 +82,8 @@ public class CaptionService extends Service {
     private static final int NOTIF_ID = 1;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService net = Executors.newSingleThreadExecutor();
+    private final ExecutorService net = Executors.newSingleThreadExecutor();      // live (partial) translations
+    private final ExecutorService netFinal = Executors.newSingleThreadExecutor(); // finished sentences, never wait behind partials
 
     // settings
     private String recLang = "uk-UA", from = "uk", to = "en";
@@ -139,7 +140,7 @@ public class CaptionService extends Service {
         SharedPreferences p = getSharedPreferences("settings", MODE_PRIVATE);
         recLang = p.getString("lang", "uk-UA");
         from = recLang.split("-")[0];
-        to = p.getString("to", "en");
+        to = p.getString("to2", "et");
         textSp = p.getInt("size", 22);
         maxLines = p.getInt("lines", 2);
         fadeSec = p.getInt("fade", 8);
@@ -229,6 +230,7 @@ public class CaptionService extends Service {
         if (projection != null) { projection.stop(); projection = null; }
         if (overlay != null) { try { wm.removeView(overlay); } catch (Exception ignored) { } overlay = null; }
         net.shutdownNow();
+        netFinal.shutdownNow();
         super.onDestroy();
     }
 
@@ -565,13 +567,14 @@ public class CaptionService extends Service {
         interimDirty = true;
         if (interimInFlight || interimQueued) return;
         interimQueued = true;
-        main.postDelayed(runInterim, 250);
+        main.postDelayed(runInterim, 700);
     }
 
     private final Runnable runInterim = new Runnable() {
         @Override public void run() {
             interimQueued = false;
             if (interim == null || interim.src == null) return;
+            if (Translator.limited()) return;       // Google is limiting us: keep requests for finished sentences
             interimDirty = false;
             interimInFlight = true;
             final Line target = interim;
@@ -595,16 +598,18 @@ public class CaptionService extends Service {
         interimSeq++;
         final Line line = new Line();
         line.src = text;
-        line.dst = interim != null && text.equals(interim.src) ? interim.dst : null;
+        line.dst = interim != null ? interim.dst : null;
         interim = null;
         lines.add(line);
         while (lines.size() > 10) lines.remove(0);
         history.add(line);
         while (history.size() > 60) history.remove(0);
         render();
-        net.execute(new Runnable() {
+        netFinal.execute(new Runnable() {
             @Override public void run() {
-                final String out = Translator.translate(text, from, to);
+                String o = Translator.translate(text, from, to);
+                if (o == null) { try { Thread.sleep(700); } catch (InterruptedException e) { return; } o = Translator.translate(text, from, to); }
+                final String out = o;
                 main.post(new Runnable() {
                     @Override public void run() {
                         if (out != null) line.dst = out;

@@ -17,6 +17,11 @@ final class Translator {
         @Override protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 300; }
     };
 
+    /** While Google is rate-limiting us, live (partial) translations are skipped so finished sentences still get through. */
+    private static volatile long limitedUntil;
+
+    static boolean limited() { return System.currentTimeMillis() < limitedUntil; }
+
     static String translate(String text, String from, String to) {
         text = text.trim();
         if (text.isEmpty()) return "";
@@ -24,9 +29,10 @@ final class Translator {
         String key = from + "|" + to + "|" + text;
         synchronized (CACHE) { String hit = CACHE.get(key); if (hit != null) return hit; }
         String out = null;
+        String q;
+        try { q = URLEncoder.encode(text, "UTF-8"); } catch (Exception e) { return null; }
         try {
-            String json = get("https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=" + from + "&tl=" + to
-                    + "&q=" + URLEncoder.encode(text, "UTF-8"));
+            String json = get("https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=" + from + "&tl=" + to + "&q=" + q);
             JSONArray parts = new JSONArray(json).getJSONArray(0);
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < parts.length(); i++) {
@@ -35,9 +41,19 @@ final class Translator {
             }
             out = sb.toString();
         } catch (Exception e) {
+            limitedUntil = System.currentTimeMillis() + 30000;
+        }
+        if (out == null || out.isEmpty()) {
+            try {   // second Google endpoint (the one Chrome's translate extension uses)
+                String json = get("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=" + from + "&tl=" + to + "&q=" + q);
+                JSONArray a = new JSONArray(json);
+                Object first = a.get(0);
+                out = first instanceof JSONArray ? ((JSONArray) first).getString(0) : String.valueOf(first);
+            } catch (Exception ignored) { }
+        }
+        if (out == null || out.isEmpty()) {
             try {
-                String json = get("https://api.mymemory.translated.net/get?langpair=" + from + "|" + to
-                        + "&q=" + URLEncoder.encode(text, "UTF-8"));
+                String json = get("https://api.mymemory.translated.net/get?langpair=" + from + "|" + to + "&q=" + q);
                 out = new JSONObject(json).getJSONObject("responseData").getString("translatedText");
             } catch (Exception ignored) { }
         }
@@ -48,20 +64,29 @@ final class Translator {
 
     private static String get(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(6000);
-        c.setReadTimeout(8000);
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(5000);
         c.setRequestProperty("User-Agent", "Mozilla/5.0");
+        c.setInstanceFollowRedirects(false);   // a redirect means Google's "too many requests" page: treat as failure
+        int code;
         try {
-            if (c.getResponseCode() != 200) throw new Exception("HTTP " + c.getResponseCode());
-            InputStream in = c.getInputStream();
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            code = c.getResponseCode();
+        } catch (Exception e) {
+            c.disconnect();
+            throw e;
+        }
+        // read the body fully and don't disconnect: the connection is then kept alive and reused,
+        // which skips a new TLS handshake for every sentence (much faster)
+        InputStream in = code == 200 ? c.getInputStream() : c.getErrorStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        if (in != null) {
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-            return bo.toString("UTF-8");
-        } finally {
-            c.disconnect();
+            in.close();
         }
+        if (code != 200) throw new Exception("HTTP " + code);
+        return bo.toString("UTF-8");
     }
 
     private Translator() { }

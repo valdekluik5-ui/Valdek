@@ -47,8 +47,7 @@ public class MainActivity extends Activity {
             { "Ukrainian", "uk-UA" }, { "Russian", "ru-RU" }, { "English", "en-US" }, { "Polish", "pl-PL" },
             { "German", "de-DE" }, { "Estonian", "et-EE" }, { "Spanish", "es-ES" }, { "French", "fr-FR" } };
     private static final String[][] TARGET = {
-            { "English", "en" }, { "Ukrainian", "uk" }, { "Russian", "ru" }, { "Polish", "pl" }, { "German", "de" },
-            { "Estonian", "et" }, { "Spanish", "es" }, { "French", "fr" } };
+            { "Estonian", "et" }, { "English", "en" }, { "Ukrainian", "uk" }, { "Russian", "ru" }, { "Polish", "pl" }, { "German", "de" }, { "Spanish", "es" }, { "French", "fr" } };
 
     private SharedPreferences prefs;
     private RadioButton directBtn, micBtn;
@@ -158,7 +157,7 @@ public class MainActivity extends Activity {
         col.addView(speakSpin);
 
         label(col, "Translate to");
-        targetSpin = spinner(TARGET, prefs.getString("to", "en"));
+        targetSpin = spinner(TARGET, prefs.getString("to2", "et"));
         col.addView(targetSpin);
 
 
@@ -405,7 +404,7 @@ public class MainActivity extends Activity {
         prefs.edit()
                 .putString("mode2", directBtn.isChecked() ? "direct" : "mic")
                 .putString("lang", SPEAK[speakSpin.getSelectedItemPosition()][1])
-                .putString("to", TARGET[targetSpin.getSelectedItemPosition()][1])
+                .putString("to2", TARGET[targetSpin.getSelectedItemPosition()][1])
                 .putInt("size", size.getProgress() + 12)
                 .putInt("lines", linesBar.getProgress() + 1)
                 .apply();
