@@ -281,9 +281,7 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     pipCaptions.setText(captions);
                     // only show the status line when something needs attention
-                    boolean ok = status == null || status.startsWith("●");
-                    pipStatus.setText(ok ? "" : status);
-                    pipStatus.setVisibility(ok ? View.GONE : View.VISIBLE);
+                    pipStatus.setText(status == null ? "" : status);
                 }
             });
         }
@@ -365,7 +363,13 @@ public class MainActivity extends Activity {
         if (!need.isEmpty()) { requestPermissions(need.toArray(new String[0]), REQ_PERMS); return; }
 
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        final String lang = SPEAK[speakSpin.getSelectedItemPosition()][1].split("-")[0];
+        if (Models.urls(lang) != null && !Models.ready(this, lang) && !prefs.getBoolean("skipModel-" + lang, false)) {
+            askModelDownload(lang);
+            return;
+        }
+
+        if (!Models.ready(this, lang) && !SpeechRecognizer.isRecognitionAvailable(this)) {
             new AlertDialog.Builder(this)
                     .setTitle("No speech recognizer")
                     .setMessage("This phone has no speech recognition service. Install or update the Google app from the Play Store, then try again.")
@@ -380,6 +384,65 @@ public class MainActivity extends Activity {
         } else {
             launchService("mic", 0, null);
         }
+    }
+
+    private void askModelDownload(final String lang) {
+        new AlertDialog.Builder(this)
+                .setTitle("Download speech model (once)")
+                .setMessage("To follow the live accurately the app recognises speech itself, straight from TikTok's sound — "
+                        + "no microphone. It needs a speech model for this language: " + Models.sizeHint(lang)
+                        + ", downloaded once and kept on the phone. Wi-Fi recommended.")
+                .setPositiveButton("Download", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) { downloadModel(lang); }
+                })
+                .setNegativeButton("Skip", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        prefs.edit().putBoolean("skipModel-" + lang, true).apply();
+                        begin();
+                    }
+                })
+                .show();
+    }
+
+    private void downloadModel(final String lang) {
+        final android.widget.ProgressBar bar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        final TextView info = text("Starting…", 14, Color.WHITE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(12), dp(22), 0);
+        box.addView(bar);
+        box.addView(info);
+        final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Downloading speech model").setView(box).setCancelable(false).show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Models.download(MainActivity.this, lang, new Models.Progress() {
+                        @Override public void update(final long done, final long total) {
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (total > 0) bar.setProgress((int) (done * 1000 / total));
+                                    info.setText((done >> 20) + (total > 0 ? " / " + (total >> 20) : "") + " MB");
+                                }
+                            });
+                        }
+                    });
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { dlg.dismiss(); toast("Speech model ready"); begin(); }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            dlg.dismiss();
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("Download failed")
+                                    .setMessage(e.getMessage() + "\n\nCheck the internet connection and try again.")
+                                    .setPositiveButton("OK", null).show();
+                        }
+                    });
+                }
+            }
+        }).start();
     }
 
     /** Guides the user through unlocking "Display over other apps", which Android restricts for apps not from the Play Store. */

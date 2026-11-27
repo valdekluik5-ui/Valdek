@@ -17,6 +17,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
@@ -99,6 +100,13 @@ public class CaptionService extends Service {
 
     // which recognizer: the phone's on-device one accepts app sound most reliably; the online one may ignore it and use the mic
     private boolean onDevice, mediaIgnored;
+
+    // built-in offline recognizer (Vosk): hears exactly the audio we capture, continuously
+    private boolean useVosk;
+    private org.vosk.Model voskModel;
+    private volatile org.vosk.Recognizer vosk;
+    private String lastPartial = "";
+    private int chunk;
     private volatile long lastSoundAt;
 
     // recognition
@@ -147,6 +155,7 @@ public class CaptionService extends Service {
         running = true;
         if (android.provider.Settings.canDrawOverlays(this)) showOverlay();
 
+        useVosk = Models.ready(this, from);
         if (direct) {
             Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
             int code = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -156,15 +165,44 @@ public class CaptionService extends Service {
                 projection.registerCallback(new MediaProjection.Callback() {
                     @Override public void onStop() { stopSelf(); }
                 }, main);
-                startCapture();
+                startCapture(false);
             } catch (Exception e) {
                 setHint("Could not capture app sound (" + e.getMessage() + "). Use Microphone mode.");
                 direct = false;
             }
         }
-        onDevice = direct && SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
-        recognizer = newRecognizer();
-        startSession();
+        if (useVosk) {
+            if (!direct) {
+                try { startCapture(true); }
+                catch (Exception e) { setHint("Microphone failed: " + e.getMessage()); }
+            }
+            setStatus("Loading speech model…");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        voskModel = new org.vosk.Model(Models.dir(CaptionService.this, from).getAbsolutePath());
+                        org.vosk.Recognizer r = new org.vosk.Recognizer(voskModel, SAMPLE_RATE);
+                        if (!running) { r.close(); return; }
+                        vosk = r;
+                        main.post(new Runnable() { @Override public void run() { setStatus("●"); } });
+                    } catch (final Throwable t) {
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                setHint("Speech model failed to load (" + t.getMessage() + "). Using the phone's recognizer.");
+                                useVosk = false;
+                                onDevice = direct && SpeechRecognizer.isOnDeviceRecognitionAvailable(CaptionService.this);
+                                recognizer = newRecognizer();
+                                startSession();
+                            }
+                        });
+                    }
+                }
+            }, "vosk-load").start();
+        } else {
+            onDevice = direct && SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
+            recognizer = newRecognizer();
+            startSession();
+        }
         main.postDelayed(watchdog, 3000);
         return START_NOT_STICKY;
     }
@@ -178,7 +216,12 @@ public class CaptionService extends Service {
         endSession();
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
         if (captureThread != null) captureThread.interrupt();
+        if (captureThread != null) { try { captureThread.join(500); } catch (InterruptedException ignored) { } }
         if (record != null) { try { record.stop(); } catch (Exception ignored) { } record.release(); record = null; }
+        org.vosk.Recognizer r = vosk;
+        vosk = null;
+        if (r != null) { try { r.close(); } catch (Throwable ignored) { } }
+        if (voskModel != null) { try { voskModel.close(); } catch (Throwable ignored) { } voskModel = null; }
         if (projection != null) { projection.stop(); projection = null; }
         if (overlay != null) { try { wm.removeView(overlay); } catch (Exception ignored) { } overlay = null; }
         net.shutdownNow();
@@ -205,23 +248,27 @@ public class CaptionService extends Service {
 
     // ---------------------------------------------------------------- app sound capture
 
-    private void startCapture() {
-        AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(projection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build();
+    /** Records app sound (MediaProjection playback capture) or, with mic=true, the microphone. */
+    private void startCapture(boolean mic) {
         AudioFormat fmt = new AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(SAMPLE_RATE)
                 .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
                 .build();
         int min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        record = new AudioRecord.Builder()
+        AudioRecord.Builder rb = new AudioRecord.Builder()
                 .setAudioFormat(fmt)
-                .setBufferSizeInBytes(Math.max(min * 4, SAMPLE_RATE * 2))
-                .setAudioPlaybackCaptureConfig(cfg)
-                .build();
+                .setBufferSizeInBytes(Math.max(min * 4, SAMPLE_RATE * 2));
+        if (mic) {
+            rb.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION);
+        } else {
+            rb.setAudioPlaybackCaptureConfig(new AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build());
+        }
+        record = rb.build();
         record.startRecording();
         lastSoundAt = System.currentTimeMillis();
         captureThread = new Thread(new Runnable() {
@@ -239,6 +286,7 @@ public class CaptionService extends Service {
                         if (s > peak) peak = s;
                     }
                     if (peak > 300) lastSoundAt = System.currentTimeMillis();
+                    if (useVosk) { voskFeed(buf, n); continue; }
                     FileDescriptor fd = pipeFd;
                     if (fd == null) {
                         for (int i = 0; i < n; i++) { ring[ringPos] = buf[i]; ringPos = (ringPos + 1) % ring.length; }
@@ -258,6 +306,50 @@ public class CaptionService extends Service {
             }
         }, "capture");
         captureThread.start();
+    }
+
+    /** Runs on the capture thread: feeds audio to the offline recognizer and posts partial/final text. */
+    private void voskFeed(byte[] buf, int n) {
+        org.vosk.Recognizer r = vosk;
+        if (r == null) return;
+        try {
+            if (r.acceptWaveForm(buf, n)) {
+                postFinal(json(r.getResult(), "text"));
+                return;
+            }
+            if (++chunk % 2 != 0) return;               // partial text every 200 ms
+            String partial = json(r.getPartialResult(), "partial");
+            if (partial.isEmpty() || partial.equals(lastPartial)) return;
+            lastPartial = partial;
+            if (partial.split(" ").length > 22) {        // long monologue: cut it into a sentence so it keeps flowing
+                postFinal(json(r.getFinalResult(), "text"));
+                r.reset();
+                return;
+            }
+            final String t = partial;
+            main.post(new Runnable() { @Override public void run() { handlePartial(t); } });
+        } catch (Throwable ignored) { }
+    }
+
+    private void postFinal(final String text) {
+        lastPartial = "";
+        main.post(new Runnable() {
+            @Override public void run() {
+                if (!text.isEmpty()) onFinal(text); else { interim = null; render(); }
+            }
+        });
+    }
+
+    private static String json(String s, String key) {
+        try { return new org.json.JSONObject(s).optString(key, "").trim(); } catch (Exception e) { return ""; }
+    }
+
+    private void handlePartial(String t) {
+        if (t == null || t.trim().isEmpty()) return;
+        if (interim == null) interim = new Line();
+        interim.src = t.trim();
+        render();
+        queueInterimTranslation();
     }
 
     /** Non-blocking write into the recognizer's pipe. A pipe that stays full means the recognizer isn't using our sound. */
@@ -302,7 +394,7 @@ public class CaptionService extends Service {
         @Override public void run() {
             if (!running) return;
             long full = pipeFullSince;
-            if (direct && listening && full > 0 && System.currentTimeMillis() - full > 2500) recognizerIgnoresMedia();
+            if (!useVosk && direct && listening && full > 0 && System.currentTimeMillis() - full > 2500) recognizerIgnoresMedia();
             if (direct && record != null) {
                 boolean silent = System.currentTimeMillis() - lastSoundAt > 12000;
                 if (silent && hint == null) setHint("No sound is reaching the app. Is the live playing? If TikTok blocks it, stop and use Microphone mode.");
@@ -378,14 +470,7 @@ public class CaptionService extends Service {
         @Override public void onEndOfSpeech() { pipeFd = null; pipeFullSince = 0; }
         @Override public void onEvent(int t, Bundle b) { }
 
-        @Override public void onPartialResults(Bundle b) {
-            String t = first(b);
-            if (t == null || t.trim().isEmpty()) return;
-            if (interim == null) interim = new Line();
-            interim.src = t.trim();
-            render();
-            queueInterimTranslation();
-        }
+        @Override public void onPartialResults(Bundle b) { handlePartial(first(b)); }
 
         @Override public void onResults(Bundle b) {
             endSession();

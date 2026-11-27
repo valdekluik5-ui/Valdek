@@ -6,8 +6,10 @@ Android 10+; the best mode needs Android 13+.
 
 How it works
 - **TikTok sound directly** (Android 13+): Android's screen-capture permission lets the app hear other apps' sound
-  (AudioPlaybackCapture). The sound goes into the phone's speech recognizer (Google), each sentence is translated
-  with Google Translate, and the result is shown in a draggable overlay. Nothing is recorded or saved except the text transcript.
+  (AudioPlaybackCapture). Since 2.0 the app recognises the speech itself with an offline Vosk model (downloaded once per
+  language, ~45–130 MB), so it follows the live continuously without the microphone. Without a model it falls back to
+  the phone's speech recognizer. Text is translated with Google Translate and shown over TikTok: transparent outlined
+  text when "Display over other apps" is allowed, otherwise a picture-in-picture subtitle bar.
 - **Microphone**: the recognizer listens through the mic while TikTok plays out loud. Use it if TikTok blocks direct
   capture on your phone (the overlay says "No sound is reaching the app").
 - Transcript (original + translation) can be shared from the app.
