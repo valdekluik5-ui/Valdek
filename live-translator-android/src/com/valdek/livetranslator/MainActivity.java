@@ -239,6 +239,8 @@ public class MainActivity extends Activity {
                 + "2. With \"TikTok sound directly\", Android asks to record or cast your screen. Choose \"A single app\" → TikTok "
                 + "if offered, or \"Entire screen\". Only the sound is used — nothing is recorded or saved.\n"
                 + "3. Open the TikTok LIVE. English subtitles appear in a black subtitle bar over TikTok. Drag it to the bottom, pinch with two fingers to make it wider (the text grows with it), swipe it off the screen to stop.\n\n"
+                + "Above the subtitles you'll see where the app is listening: \"● LIVE · TikTok sound\" means it hears TikTok directly; \"● LIVE · MIC\" means it uses the microphone. "
+                + "When the microphone is in use, Android also shows a green dot at the top right of the screen.\n\n"
                 + "If it says no sound is reaching the app, TikTok is blocking direct capture on your phone: stop, choose "
                 + "\"Microphone\", turn the TikTok volume up (no headphones) and start again.\n\n"
                 + "Speech recognition uses your phone's Google speech service. If Ukrainian isn't recognised, install or update the "

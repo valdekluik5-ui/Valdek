@@ -42,6 +42,11 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -88,9 +93,12 @@ public class CaptionService extends Service {
     private MediaProjection projection;
     private AudioRecord record;
     private Thread captureThread;
-    private volatile OutputStream pipeOut;
-    private OutputStream pipeWriter;  // kept for closing after pipeOut is detached at end of speech
-    private ParcelFileDescriptor pipeRead;
+    private volatile FileDescriptor pipeFd;   // where captured app sound goes; null between sessions (then it's buffered)
+    private ParcelFileDescriptor pipeWrite, pipeRead;
+    private volatile long pipeFullSince;       // >0 while the recognizer isn't reading the sound we give it
+
+    // which recognizer: the phone's on-device one accepts app sound most reliably; the online one may ignore it and use the mic
+    private boolean onDevice, mediaIgnored;
     private volatile long lastSoundAt;
 
     // recognition
@@ -154,6 +162,7 @@ public class CaptionService extends Service {
                 direct = false;
             }
         }
+        onDevice = direct && SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
         recognizer = newRecognizer();
         startSession();
         main.postDelayed(watchdog, 3000);
@@ -220,7 +229,7 @@ public class CaptionService extends Service {
                 byte[] buf = new byte[3200]; // 100 ms
                 byte[] ring = new byte[SAMPLE_RATE * 2 * 2]; // last 2 s (fits the 64 KB pipe without blocking) heard while no session was reading
                 int ringPos = 0, ringLen = 0;
-                OutputStream lastOut = null;
+                FileDescriptor lastFd = null;
                 while (running && !Thread.currentThread().isInterrupted()) {
                     int n = record.read(buf, 0, buf.length);
                     if (n <= 0) continue;
@@ -230,45 +239,84 @@ public class CaptionService extends Service {
                         if (s > peak) peak = s;
                     }
                     if (peak > 300) lastSoundAt = System.currentTimeMillis();
-                    OutputStream out = pipeOut;
-                    if (out == null) {
+                    FileDescriptor fd = pipeFd;
+                    if (fd == null) {
                         for (int i = 0; i < n; i++) { ring[ringPos] = buf[i]; ringPos = (ringPos + 1) % ring.length; }
                         ringLen = Math.min(ring.length, ringLen + n);
                     } else {
-                        try {
-                            if (out != lastOut && ringLen > 0) {   // new session: first feed it what it missed
-                                int start = (ringPos - ringLen + ring.length) % ring.length;
-                                int first = Math.min(ringLen, ring.length - start);
-                                out.write(ring, start, first);
-                                if (ringLen > first) out.write(ring, 0, ringLen - first);
-                            }
-                            ringLen = 0;
-                            out.write(buf, 0, n);
-                        } catch (IOException e) { if (pipeOut == out) pipeOut = null; }
+                        if (fd != lastFd && ringLen > 0) {   // new session: first feed it what it missed
+                            int start = (ringPos - ringLen + ring.length) % ring.length;
+                            int first = Math.min(ringLen, ring.length - start);
+                            feed(fd, ring, start, first);
+                            if (ringLen > first) feed(fd, ring, 0, ringLen - first);
+                        }
+                        ringLen = 0;
+                        feed(fd, buf, 0, n);
                     }
-                    lastOut = out;
+                    lastFd = fd;
                 }
             }
         }, "capture");
         captureThread.start();
     }
 
+    /** Non-blocking write into the recognizer's pipe. A pipe that stays full means the recognizer isn't using our sound. */
+    private void feed(FileDescriptor fd, byte[] b, int off, int len) {
+        while (len > 0) {
+            try {
+                int w = Os.write(fd, b, off, len);
+                off += w; len -= w;
+                pipeFullSince = 0;
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EAGAIN) { if (pipeFullSince == 0) pipeFullSince = System.currentTimeMillis(); }
+                else if (pipeFd == fd) pipeFd = null;
+                return;
+            } catch (IOException e) {
+                return;
+            }
+        }
+    }
+
+    /** Called when the recognizer ignores the app sound we hand it (it is listening to the microphone instead). */
+    private void recognizerIgnoresMedia() {
+        pipeFullSince = 0;
+        if (onDevice) {                 // try the other recognizer
+            switchRecognizer(false);
+        } else if (!mediaIgnored) {
+            mediaIgnored = true;
+            setHint("Your phone's speech recognizer won't take TikTok sound, so it's listening with the MIC. Turn TikTok volume up.");
+            setStatus("●");
+        }
+    }
+
+    private void switchRecognizer(boolean useOnDevice) {
+        try { recognizer.cancel(); } catch (Exception ignored) { }
+        try { recognizer.destroy(); } catch (Exception ignored) { }
+        endSession();
+        onDevice = useOnDevice;
+        recognizer = newRecognizer();
+        restart(50);
+    }
+
     private final Runnable watchdog = new Runnable() {
         @Override public void run() {
             if (!running) return;
+            long full = pipeFullSince;
+            if (direct && listening && full > 0 && System.currentTimeMillis() - full > 2500) recognizerIgnoresMedia();
             if (direct && record != null) {
                 boolean silent = System.currentTimeMillis() - lastSoundAt > 12000;
                 if (silent && hint == null) setHint("No sound is reaching the app. Is the live playing? If TikTok blocks it, stop and use Microphone mode.");
                 else if (!silent && hint != null && hint.startsWith("No sound")) setHint(null);
             }
-            main.postDelayed(this, 3000);
+            main.postDelayed(this, 1000);
         }
     };
 
     // ---------------------------------------------------------------- speech recognition
 
     private SpeechRecognizer newRecognizer() {
-        SpeechRecognizer r = SpeechRecognizer.createSpeechRecognizer(this);
+        SpeechRecognizer r = onDevice ? SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                : SpeechRecognizer.createSpeechRecognizer(this);
         r.setRecognitionListener(listener);
         return r;
     }
@@ -286,8 +334,12 @@ public class CaptionService extends Service {
             try {
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
                 pipeRead = pipe[0];
-                pipeWriter = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
-                pipeOut = pipeWriter;
+                pipeWrite = pipe[1];
+                FileDescriptor wfd = pipe[1].getFileDescriptor();
+                try { Os.fcntlInt(wfd, OsConstants.F_SETFL, Os.fcntlInt(wfd, OsConstants.F_GETFL, 0) | OsConstants.O_NONBLOCK); }
+                catch (ErrnoException ignored) { }
+                pipeFullSince = 0;
+                pipeFd = wfd;
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0]);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
@@ -308,10 +360,9 @@ public class CaptionService extends Service {
 
     private void endSession() {
         listening = false;
-        pipeOut = null;
-        OutputStream out = pipeWriter;
-        pipeWriter = null;
-        if (out != null) { try { out.close(); } catch (IOException ignored) { } }
+        pipeFd = null;
+        pipeFullSince = 0;
+        if (pipeWrite != null) { try { pipeWrite.close(); } catch (IOException ignored) { } pipeWrite = null; }
         if (pipeRead != null) { try { pipeRead.close(); } catch (IOException ignored) { } pipeRead = null; }
     }
 
@@ -324,7 +375,7 @@ public class CaptionService extends Service {
         @Override public void onBeginningOfSpeech() { }
         @Override public void onRmsChanged(float v) { }
         @Override public void onBufferReceived(byte[] b) { }
-        @Override public void onEndOfSpeech() { pipeOut = null; }
+        @Override public void onEndOfSpeech() { pipeFd = null; pipeFullSince = 0; }
         @Override public void onEvent(int t, Bundle b) { }
 
         @Override public void onPartialResults(Bundle b) {
@@ -351,6 +402,17 @@ public class CaptionService extends Service {
                 setHint("Microphone permission is missing. Open the app and allow it.");
                 return;
             }
+            if (onDevice && (error == 12 /* ERROR_LANGUAGE_NOT_SUPPORTED */ || error == 13 /* ERROR_LANGUAGE_UNAVAILABLE */)) {
+                // the on-device recognizer lacks this language: ask the phone to download it, use the online one meanwhile
+                if (error == 13) {
+                    try {
+                        Intent dl = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE, recLang);
+                        recognizer.triggerModelDownload(dl);
+                    } catch (Exception ignored) { }
+                }
+                switchRecognizer(false);
+                return;
+            }
             if (error == 12 /* ERROR_LANGUAGE_NOT_SUPPORTED */ || error == 13 /* ERROR_LANGUAGE_UNAVAILABLE */) {
                 setHint("Your phone's speech recognizer doesn't have this language. Install it: Settings → Google → "
                         + "Voice / Speech recognition → Languages, or install the Google app.");
@@ -363,6 +425,7 @@ public class CaptionService extends Service {
             boolean quick = System.currentTimeMillis() - sessionStart < 1500
                     && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
             quickErrors = quick ? quickErrors + 1 : 0;
+            if (onDevice && quickErrors >= 3) { quickErrors = 0; switchRecognizer(false); return; }
             if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) setStatus("Network problem — retrying…");
             restart(quickErrors > 3 ? Math.min(2000, 300L * quickErrors) : 30);
         }
@@ -446,7 +509,8 @@ public class CaptionService extends Service {
     };
 
     private void setStatus(String s) {
-        if (s != null && s.startsWith("●")) s = "● LIVE";
+        if (s != null && s.startsWith("●"))
+            s = !direct ? "● LIVE · MIC" : mediaIgnored ? "● LIVE · MIC (phone won't take TikTok sound)" : "● LIVE · TikTok sound";
         lastStatus = s;
         if (statusView != null) statusView.setText(s);
         Sink k = sink;
