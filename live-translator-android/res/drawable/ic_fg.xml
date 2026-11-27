@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- speech bubble with a cyan/pink offset (TikTok-style colours) and a "UA→EN" mark -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#25F4EE" android:pathData="M30,34h44a8,8 0,0 1,8 8v20a8,8 0,0 1,-8 8H50l-12,10v-10h-8a8,8 0,0 1,-8 -8V42a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#FE2C55" android:pathData="M34,30h44a8,8 0,0 1,8 8v20a8,8 0,0 1,-8 8H54l-12,10v-10h-8a8,8 0,0 1,-8 -8V38a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M32,32h44a8,8 0,0 1,8 8v20a8,8 0,0 1,-8 8H52l-12,10v-10h-8a8,8 0,0 1,-8 -8V40a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#111111" android:pathData="M36,43h12v4h-12zM36,51h20v4h-20zM60,43h12v4h-12zM62,51h12v4h-12z" />
+</vector>

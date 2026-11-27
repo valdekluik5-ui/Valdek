@@ -1,0 +1,538 @@
+package com.valdek.livetranslator;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Foreground service that listens (to another app's sound via MediaProjection playback capture, or to the microphone),
+ * runs the phone's speech recognizer on it, translates each sentence and shows it in a floating window over other apps.
+ */
+public class CaptionService extends Service {
+    static final String ACTION_STOP = "com.valdek.livetranslator.STOP";
+    static final String EXTRA_MODE = "mode";          // "direct" or "mic"
+    static final String EXTRA_RESULT_CODE = "code";
+    static final String EXTRA_RESULT_DATA = "data";
+    static final String TRANSCRIPT = "transcript.txt";
+    static volatile boolean running;
+
+    private static final int SAMPLE_RATE = 16000;
+    private static final int NOTIF_ID = 1;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService net = Executors.newSingleThreadExecutor();
+
+    // settings
+    private String recLang = "uk-UA", from = "uk", to = "en";
+    private boolean direct, showSrc = true;
+    private int maxLines = 2, fadeSec = 8;
+    private float textSp = 22;
+
+    // audio
+    private MediaProjection projection;
+    private AudioRecord record;
+    private Thread captureThread;
+    private volatile OutputStream pipeOut;
+    private ParcelFileDescriptor pipeRead;
+    private volatile long lastSoundAt;
+
+    // recognition
+    private SpeechRecognizer recognizer;
+    private boolean listening;
+    private int quickErrors;
+    private long sessionStart;
+
+    // captions
+    private static final class Line { String src, dst; }
+    private final List<Line> lines = new ArrayList<>();
+    private Line interim;
+    private String hint;
+    private long interimSeq;
+    private boolean interimQueued;
+
+    // overlay
+    private WindowManager wm;
+    private LinearLayout overlay;
+    private TextView captionView, statusView;
+    private WindowManager.LayoutParams lp;
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || ACTION_STOP.equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
+        if (running) return START_NOT_STICKY;
+
+        SharedPreferences p = getSharedPreferences("settings", MODE_PRIVATE);
+        recLang = p.getString("lang", "uk-UA");
+        from = recLang.split("-")[0];
+        to = p.getString("to", "en");
+        showSrc = p.getBoolean("showSrc", true);
+        textSp = p.getInt("size", 22);
+        maxLines = p.getInt("lines", 2);
+        fadeSec = p.getInt("fade", 8);
+        direct = "direct".equals(intent.getStringExtra(EXTRA_MODE)) && Build.VERSION.SDK_INT >= 33;
+
+        int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        if (direct) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        try {
+            startForeground(NOTIF_ID, buildNotification(), type);
+        } catch (Exception e) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        running = true;
+        showOverlay();
+
+        if (direct) {
+            Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
+            int code = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+            try {
+                MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                projection = mpm.getMediaProjection(code, data);
+                projection.registerCallback(new MediaProjection.Callback() {
+                    @Override public void onStop() { stopSelf(); }
+                }, main);
+                startCapture();
+            } catch (Exception e) {
+                setHint("Could not capture app sound (" + e.getMessage() + "). Use Microphone mode.");
+                direct = false;
+            }
+        }
+        recognizer = newRecognizer();
+        startSession();
+        main.postDelayed(watchdog, 3000);
+        return START_NOT_STICKY;
+    }
+
+    @Override public void onDestroy() {
+        running = false;
+        main.removeCallbacksAndMessages(null);
+        endSession();
+        if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
+        if (captureThread != null) captureThread.interrupt();
+        if (record != null) { try { record.stop(); } catch (Exception ignored) { } record.release(); record = null; }
+        if (projection != null) { projection.stop(); projection = null; }
+        if (overlay != null) { try { wm.removeView(overlay); } catch (Exception ignored) { } overlay = null; }
+        net.shutdownNow();
+        super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- notification
+
+    private Notification buildNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel("captions", "Live subtitles", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, CaptionService.class).setAction(ACTION_STOP),
+                PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent open = PendingIntent.getActivity(this, 2, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, "captions")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Live Translator is on")
+                .setContentText("Translating " + from.toUpperCase(Locale.ROOT) + " → " + to.toUpperCase(Locale.ROOT))
+                .setContentIntent(open)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+                .build();
+    }
+
+    // ---------------------------------------------------------------- app sound capture
+
+    private void startCapture() {
+        AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build();
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build();
+        int min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        record = new AudioRecord.Builder()
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(Math.max(min * 4, SAMPLE_RATE * 2))
+                .setAudioPlaybackCaptureConfig(cfg)
+                .build();
+        record.startRecording();
+        lastSoundAt = System.currentTimeMillis();
+        captureThread = new Thread(new Runnable() {
+            @Override public void run() {
+                byte[] buf = new byte[3200]; // 100 ms
+                while (running && !Thread.currentThread().isInterrupted()) {
+                    int n = record.read(buf, 0, buf.length);
+                    if (n <= 0) continue;
+                    int peak = 0;
+                    for (int i = 0; i + 1 < n; i += 2) {
+                        int s = Math.abs((short) ((buf[i] & 0xff) | (buf[i + 1] << 8)));
+                        if (s > peak) peak = s;
+                    }
+                    if (peak > 300) lastSoundAt = System.currentTimeMillis();
+                    OutputStream out = pipeOut;
+                    if (out != null) {
+                        try { out.write(buf, 0, n); } catch (IOException e) { pipeOut = null; }
+                    }
+                }
+            }
+        }, "capture");
+        captureThread.start();
+    }
+
+    private final Runnable watchdog = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            if (direct && record != null) {
+                boolean silent = System.currentTimeMillis() - lastSoundAt > 12000;
+                if (silent && hint == null) setHint("No sound is reaching the app. Is the live playing? If TikTok blocks it, stop and use Microphone mode.");
+                else if (!silent && hint != null && hint.startsWith("No sound")) setHint(null);
+            }
+            main.postDelayed(this, 3000);
+        }
+    };
+
+    // ---------------------------------------------------------------- speech recognition
+
+    private SpeechRecognizer newRecognizer() {
+        SpeechRecognizer r = SpeechRecognizer.createSpeechRecognizer(this);
+        r.setRecognitionListener(listener);
+        return r;
+    }
+
+    private void startSession() {
+        if (!running || listening) return;
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, recLang);
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L);
+        if (direct && record != null) {
+            try {
+                ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+                pipeRead = pipe[0];
+                pipeOut = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0]);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE);
+            } catch (IOException e) {
+                setHint("Audio pipe failed: " + e.getMessage());
+            }
+        }
+        listening = true;
+        sessionStart = System.currentTimeMillis();
+        try {
+            recognizer.startListening(i);
+        } catch (Exception e) {
+            listening = false;
+            restart(1000);
+        }
+    }
+
+    private void endSession() {
+        listening = false;
+        OutputStream out = pipeOut;
+        pipeOut = null;
+        if (out != null) { try { out.close(); } catch (IOException ignored) { } }
+        if (pipeRead != null) { try { pipeRead.close(); } catch (IOException ignored) { } pipeRead = null; }
+    }
+
+    private void restart(long delay) {
+        main.postDelayed(new Runnable() { @Override public void run() { startSession(); } }, delay);
+    }
+
+    private final RecognitionListener listener = new RecognitionListener() {
+        @Override public void onReadyForSpeech(Bundle b) { setStatus(direct ? "● Listening to app sound" : "● Listening (microphone)"); }
+        @Override public void onBeginningOfSpeech() { }
+        @Override public void onRmsChanged(float v) { }
+        @Override public void onBufferReceived(byte[] b) { }
+        @Override public void onEndOfSpeech() { }
+        @Override public void onEvent(int t, Bundle b) { }
+
+        @Override public void onPartialResults(Bundle b) {
+            String t = first(b);
+            if (t == null || t.trim().isEmpty()) return;
+            if (interim == null) interim = new Line();
+            interim.src = t.trim();
+            render();
+            queueInterimTranslation();
+        }
+
+        @Override public void onResults(Bundle b) {
+            endSession();
+            quickErrors = 0;
+            String t = first(b);
+            if (t != null && !t.trim().isEmpty()) onFinal(t.trim());
+            else interim = null;
+            restart(50);
+        }
+
+        @Override public void onError(int error) {
+            endSession();
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                setHint("Microphone permission is missing. Open the app and allow it.");
+                return;
+            }
+            if (error == 12 /* ERROR_LANGUAGE_NOT_SUPPORTED */ || error == 13 /* ERROR_LANGUAGE_UNAVAILABLE */) {
+                setHint("Your phone's speech recognizer doesn't have this language. Install it: Settings → Google → "
+                        + "Voice / Speech recognition → Languages, or install the Google app.");
+            }
+            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT
+                    || error == 11 /* ERROR_SERVER_DISCONNECTED */) {
+                try { recognizer.destroy(); } catch (Exception ignored) { }
+                recognizer = newRecognizer();
+            }
+            boolean quick = System.currentTimeMillis() - sessionStart < 1500
+                    && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
+            quickErrors = quick ? quickErrors + 1 : 0;
+            if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) setStatus("Network problem — retrying…");
+            restart(quickErrors > 3 ? Math.min(5000, 500L * quickErrors) : 150);
+        }
+    };
+
+    private static String first(Bundle b) {
+        if (b == null) return null;
+        ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        return r == null || r.isEmpty() ? null : r.get(0);
+    }
+
+    // ---------------------------------------------------------------- translation
+
+    private void queueInterimTranslation() {
+        if (interimQueued) return;
+        interimQueued = true;
+        main.postDelayed(new Runnable() {
+            @Override public void run() {
+                interimQueued = false;
+                if (interim == null || interim.src == null) return;
+                final Line target = interim;
+                final String text = target.src;
+                final long seq = ++interimSeq;
+                net.execute(new Runnable() {
+                    @Override public void run() {
+                        final String out = Translator.translate(text, from, to);
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                if (out != null && seq == interimSeq && interim == target) { target.dst = out; render(); }
+                            }
+                        });
+                    }
+                });
+            }
+        }, 500);
+    }
+
+    private void onFinal(final String text) {
+        interimSeq++;
+        final Line line = new Line();
+        line.src = text;
+        line.dst = interim != null && text.equals(interim.src) ? interim.dst : null;
+        interim = null;
+        lines.add(line);
+        while (lines.size() > 10) lines.remove(0);
+        render();
+        net.execute(new Runnable() {
+            @Override public void run() {
+                final String out = Translator.translate(text, from, to);
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (out != null) line.dst = out;
+                        else setStatus("Translation failed — check internet");
+                        render();
+                        saveTranscript(text, out);
+                    }
+                });
+            }
+        });
+    }
+
+    private void saveTranscript(String src, String dst) {
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
+        try (FileOutputStream f = openFileOutput(TRANSCRIPT, Context.MODE_APPEND)) {
+            f.write(("[" + time + "]\n" + src + "\n" + (dst == null ? "" : dst) + "\n\n").getBytes("UTF-8"));
+        } catch (IOException ignored) { }
+    }
+
+    // ---------------------------------------------------------------- overlay
+
+    private final Runnable fade = new Runnable() {
+        @Override public void run() { lines.clear(); interim = null; render(); }
+    };
+
+    private void setStatus(String s) { if (statusView != null) statusView.setText(s); }
+
+    private void setHint(String h) { hint = h; render(); }
+
+    private void render() {
+        if (captionView == null) return;
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        List<Line> shown = new ArrayList<>(lines);
+        if (interim != null) shown.add(interim);
+        int startAt = Math.max(0, shown.size() - Math.max(1, maxLines));
+        for (int k = startAt; k < shown.size(); k++) {
+            Line l = shown.get(k);
+            if (sb.length() > 0) sb.append("\n");
+            if (showSrc && l.src != null) {
+                int s = sb.length();
+                sb.append(l.src).append("\n");
+                sb.setSpan(new ForegroundColorSpan(0xFFFFE066), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new RelativeSizeSpan(0.68f), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            int s = sb.length();
+            sb.append(l.dst != null ? l.dst : "…");
+            sb.setSpan(new StyleSpan(Typeface.BOLD), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (hint != null) {
+            if (sb.length() > 0) sb.append("\n");
+            int s = sb.length();
+            sb.append(hint);
+            sb.setSpan(new ForegroundColorSpan(0xFFFF8A8A), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new RelativeSizeSpan(0.6f), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if (sb.length() == 0) {
+            sb.append("Waiting for speech…");
+            sb.setSpan(new ForegroundColorSpan(0x99FFFFFF), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new RelativeSizeSpan(0.7f), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        captionView.setText(sb);
+        main.removeCallbacks(fade);
+        if (fadeSec > 0 && (!lines.isEmpty() || interim != null)) main.postDelayed(fade, fadeSec * 1000L);
+    }
+
+    private int dp(float v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
+
+    private void showOverlay() {
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+
+        overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setPadding(dp(12), dp(6), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xCC000000);
+        bg.setCornerRadius(dp(16));
+        overlay.setBackground(bg);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        statusView = new TextView(this);
+        statusView.setTextColor(0x99FFFFFF);
+        statusView.setTextSize(11);
+        statusView.setText("Starting…  (drag to move)");
+        header.addView(statusView, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView smaller = headerButton("A−"), bigger = headerButton("A+"), close = headerButton("✕");
+        smaller.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { resize(-2); } });
+        bigger.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { resize(2); } });
+        close.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { stopSelf(); } });
+        header.addView(smaller); header.addView(bigger); header.addView(close);
+        overlay.addView(header);
+
+        captionView = new TextView(this);
+        captionView.setTextColor(Color.WHITE);
+        captionView.setTextSize(textSp);
+        captionView.setGravity(Gravity.CENTER_HORIZONTAL);
+        captionView.setShadowLayer(4, 0, 2, Color.BLACK);
+        captionView.setLineSpacing(0, 1.05f);
+        overlay.addView(captionView);
+
+        lp = new WindowManager.LayoutParams(
+                (int) (dm.widthPixels * 0.94f), WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        SharedPreferences p = getSharedPreferences("settings", MODE_PRIVATE);
+        lp.x = p.getInt("x", (int) (dm.widthPixels * 0.03f));
+        lp.y = p.getInt("y", (int) (dm.heightPixels * 0.55f));
+
+        View.OnTouchListener drag = new View.OnTouchListener() {
+            float sx, sy; int ox, oy;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN: sx = e.getRawX(); sy = e.getRawY(); ox = lp.x; oy = lp.y; return true;
+                    case MotionEvent.ACTION_MOVE:
+                        lp.x = ox + (int) (e.getRawX() - sx); lp.y = oy + (int) (e.getRawY() - sy);
+                        wm.updateViewLayout(overlay, lp); return true;
+                    case MotionEvent.ACTION_UP:
+                        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("x", lp.x).putInt("y", lp.y).apply();
+                        return true;
+                }
+                return false;
+            }
+        };
+        overlay.setOnTouchListener(drag);
+        captionView.setOnTouchListener(drag);
+        statusView.setOnTouchListener(drag);
+        try {
+            wm.addView(overlay, lp);
+        } catch (Exception e) {
+            overlay = null; captionView = null; statusView = null;
+        }
+        render();
+    }
+
+    private TextView headerButton(String label) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(15);
+        t.setPadding(dp(10), dp(4), dp(10), dp(4));
+        return t;
+    }
+
+    private void resize(int delta) {
+        textSp = Math.max(12, Math.min(48, textSp + delta));
+        captionView.setTextSize(textSp);
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("size", (int) textSp).apply();
+    }
+}

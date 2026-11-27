@@ -9,6 +9,7 @@ Projects built with Claude.
 - `launchpad/` — Dragon, a personal earning-path tracker (income, fix & sell, apps, Cyber Shift program)
 - `launchpad-android/` — Dragon as an Android app (APK), built with `build.sh`
 - `dragon-windows/` — Dragon for Windows: the app plus a training browser pane, built with `dotnet build`
+- `live-translator-android/` — Live Translator Android app (APK): floating English subtitles over TikTok LIVE
 - `live-translator/` — English subtitles for Ukrainian TikTok LIVE streams you watch (tab audio, floating window) or your own streams (mic); Chrome/Edge on PC,
   live at https://valdekluik5-ui.github.io/Valdek/live-translator/ once merged to `main`
 
