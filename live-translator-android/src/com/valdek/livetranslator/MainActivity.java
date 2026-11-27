@@ -13,6 +13,9 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.app.PictureInPictureParams;
+import android.content.res.Configuration;
+import android.util.Rational;
 import android.provider.Settings;
 import android.speech.SpeechRecognizer;
 import android.util.TypedValue;
@@ -55,7 +58,10 @@ public class MainActivity extends Activity {
     private TextView sizeLabel, linesLabel;
     private SeekBar linesBar;
     private Button startBtn;
-    private boolean pendingStart;
+    private boolean pendingStart, resumed;
+    private ScrollView mainView;
+    private LinearLayout pipView;
+    private TextView pipCaptions, pipStatus;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -63,8 +69,11 @@ public class MainActivity extends Activity {
         buildUi();
     }
 
+    @Override protected void onPause() { super.onPause(); resumed = false; }
+
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         updateButton();
         if (pendingStart && Settings.canDrawOverlays(this)) { pendingStart = false; begin(); }
     }
@@ -220,7 +229,7 @@ public class MainActivity extends Activity {
                 + "1. Tap Start and allow what the phone asks: microphone, \"display over other apps\" and notifications.\n"
                 + "2. With \"TikTok sound directly\", Android asks to record or cast your screen. Choose \"A single app\" → TikTok "
                 + "if offered, or \"Entire screen\". Only the sound is used — nothing is recorded or saved.\n"
-                + "3. Open the TikTok LIVE. English subtitles appear in a floating box. Drag it anywhere; A−/A+ change the size, ✕ stops.\n\n"
+                + "3. Open the TikTok LIVE. English subtitles appear in a floating window. Picture-in-picture: drag it, pinch to resize, swipe it away to stop. Floating box: drag it; A−/A+ change the size, ✕ stops.\n\n"
                 + "If it says no sound is reaching the app, TikTok is blocking direct capture on your phone: stop, choose "
                 + "\"Microphone\", turn the TikTok volume up (no headphones) and start again.\n\n"
                 + "Speech recognition uses your phone's Google speech service. If Ukrainian isn't recognised, install or update the "
@@ -231,7 +240,71 @@ public class MainActivity extends Activity {
         help.setLineSpacing(0, 1.15f);
         col.addView(help);
 
+        mainView = scroll;
         setContentView(scroll);
+        buildPipView();
+    }
+
+    // ---------------------------------------------------------------- picture-in-picture subtitles
+
+    private void buildPipView() {
+        pipView = new LinearLayout(this);
+        pipView.setOrientation(LinearLayout.VERTICAL);
+        pipView.setBackgroundColor(0xFF000000);
+        pipView.setGravity(Gravity.CENTER);
+        pipView.setPadding(dp(6), dp(4), dp(6), dp(4));
+        pipStatus = text("", 9, 0x99FFFFFF);
+        pipStatus.setGravity(Gravity.CENTER_HORIZONTAL);
+        pipView.addView(pipStatus);
+        pipCaptions = text("", 15, Color.WHITE);
+        pipCaptions.setGravity(Gravity.CENTER_HORIZONTAL);
+        pipView.addView(pipCaptions);
+    }
+
+    private final CaptionService.Sink sink = new CaptionService.Sink() {
+        @Override public void show(final CharSequence captions, final String status) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { pipCaptions.setText(captions); pipStatus.setText(status); }
+            });
+        }
+    };
+
+    private PictureInPictureParams pipParams() {
+        return new PictureInPictureParams.Builder().setAspectRatio(new Rational(2, 1)).build();
+    }
+
+    private boolean enterPip() {
+        try {
+            return enterPictureInPictureMode(pipParams());
+        } catch (Exception e) {
+            toast("This phone doesn't allow picture-in-picture for the app: " + e.getMessage());
+            return false;
+        }
+    }
+
+    @Override public void onPictureInPictureModeChanged(boolean inPip, Configuration cfg) {
+        super.onPictureInPictureModeChanged(inPip, cfg);
+        if (inPip) {
+            setContentView(pipView);
+            CaptionService.attach(sink);
+        } else {
+            CaptionService.attach(null);
+            setContentView(mainView);
+            updateButton();
+            // closing the picture-in-picture window (instead of expanding it) stops the subtitles
+            mainView.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!resumed && CaptionService.running)
+                        startService(new Intent(MainActivity.this, CaptionService.class).setAction(CaptionService.ACTION_STOP));
+                }
+            }, 700);
+        }
+    }
+
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // going Home while subtitles run without the overlay: keep them visible in picture-in-picture
+        if (CaptionService.running && !Settings.canDrawOverlays(this)) enterPip();
     }
 
     private void updateLabels() {
@@ -271,11 +344,19 @@ public class MainActivity extends Activity {
         }
         if (!need.isEmpty()) { requestPermissions(need.toArray(new String[0]), REQ_PERMS); return; }
 
-        if (!Settings.canDrawOverlays(this)) {
+        if (!Settings.canDrawOverlays(this) && !prefs.getBoolean("usePip", false)) {
             new AlertDialog.Builder(this)
-                    .setTitle("Allow the floating subtitles")
-                    .setMessage("On the next screen, switch on \"Allow display over other apps\" for Live Translator, then come back.")
-                    .setPositiveButton("Open settings", new android.content.DialogInterface.OnClickListener() {
+                    .setTitle("How to show the subtitles?")
+                    .setMessage("Picture-in-picture: the subtitles appear in a small window over TikTok that you can move and "
+                            + "resize with two fingers. Works on every phone, no extra permission.\n\n"
+                            + "Floating box: needs \"Display over other apps\", which many phones block for apps not from the Play Store.")
+                    .setPositiveButton("Picture-in-picture", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            prefs.edit().putBoolean("usePip", true).apply();
+                            begin();
+                        }
+                    })
+                    .setNeutralButton("Floating box", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
                             pendingStart = true;
                             startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
@@ -323,8 +404,14 @@ public class MainActivity extends Activity {
         if (data != null) i.putExtra(CaptionService.EXTRA_RESULT_CODE, code).putExtra(CaptionService.EXTRA_RESULT_DATA, data);
         startForegroundService(i);
         // open TikTok only once the service is up: Android 14+ lets it use the microphone only if started while this app is visible
+        final boolean pip = !Settings.canDrawOverlays(this);
         startBtn.postDelayed(new Runnable() {
-            @Override public void run() { updateButton(); if (CaptionService.running) openTikTok(); }
+            @Override public void run() {
+                updateButton();
+                if (!CaptionService.running) return;
+                if (pip && !enterPip()) return;
+                startBtn.postDelayed(new Runnable() { @Override public void run() { openTikTok(); } }, pip ? 600 : 0);
+            }
         }, 1200);
     }
 

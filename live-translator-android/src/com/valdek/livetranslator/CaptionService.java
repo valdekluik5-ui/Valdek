@@ -65,6 +65,13 @@ public class CaptionService extends Service {
     static final String TRANSCRIPT = "transcript.txt";
     static volatile boolean running;
 
+    /** Receives the subtitles when they are shown in the app's picture-in-picture window instead of the overlay. */
+    interface Sink { void show(CharSequence captions, String status); }
+    static volatile Sink sink;
+    private static CharSequence lastCaptions = "";
+    private static String lastStatus = "Starting…";
+    static void attach(Sink s) { sink = s; if (s != null) s.show(lastCaptions, lastStatus); }
+
     private static final int SAMPLE_RATE = 16000;
     private static final int NOTIF_ID = 1;
 
@@ -130,7 +137,7 @@ public class CaptionService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
-        showOverlay();
+        if (android.provider.Settings.canDrawOverlays(this)) showOverlay();
 
         if (direct) {
             Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
@@ -156,6 +163,9 @@ public class CaptionService extends Service {
     @Override public void onDestroy() {
         running = false;
         main.removeCallbacksAndMessages(null);
+        lastCaptions = ""; lastStatus = "Stopped";
+        Sink k = sink;
+        if (k != null) k.show("", "Stopped — open the app to start again");
         endSession();
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
         if (captureThread != null) captureThread.interrupt();
@@ -409,12 +419,16 @@ public class CaptionService extends Service {
         @Override public void run() { lines.clear(); interim = null; render(); }
     };
 
-    private void setStatus(String s) { if (statusView != null) statusView.setText(s); }
+    private void setStatus(String s) {
+        lastStatus = s;
+        if (statusView != null) statusView.setText(s);
+        Sink k = sink;
+        if (k != null) k.show(lastCaptions, s);
+    }
 
     private void setHint(String h) { hint = h; render(); }
 
     private void render() {
-        if (captionView == null) return;
         SpannableStringBuilder sb = new SpannableStringBuilder();
         List<Line> shown = new ArrayList<>(lines);
         if (interim != null) shown.add(interim);
@@ -444,7 +458,10 @@ public class CaptionService extends Service {
             sb.setSpan(new ForegroundColorSpan(0x99FFFFFF), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.setSpan(new RelativeSizeSpan(0.7f), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        captionView.setText(sb);
+        lastCaptions = sb;
+        if (captionView != null) captionView.setText(sb);
+        Sink k = sink;
+        if (k != null) k.show(sb, lastStatus);
         main.removeCallbacks(fade);
         if (fadeSec > 0 && (!lines.isEmpty() || interim != null)) main.postDelayed(fade, fadeSec * 1000L);
     }
