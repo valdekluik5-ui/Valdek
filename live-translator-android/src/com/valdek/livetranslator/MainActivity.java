@@ -215,7 +215,7 @@ public class MainActivity extends Activity {
         col.addView(tiktok, row);
         tiktok.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { openTikTok(); } });
 
-        setupBtn = button("Set up subtitles over TikTok", 0xFF1F6FEB);
+        setupBtn = button("Optional: movable subtitle box (needs permission)", 0xFF2A2F3A);
         setupBtn.setTextSize(14);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
         sp.topMargin = dp(10);
@@ -245,7 +245,7 @@ public class MainActivity extends Activity {
                 + "1. Tap Start and allow what the phone asks: microphone, \"display over other apps\" and notifications.\n"
                 + "2. With \"TikTok sound directly\", Android asks to record or cast your screen. Choose \"A single app\" → TikTok "
                 + "if offered, or \"Entire screen\". Only the sound is used — nothing is recorded or saved.\n"
-                + "3. Open the TikTok LIVE. English subtitles appear in a floating window. Picture-in-picture: drag it, pinch to resize, swipe it away to stop. Floating box: drag it; A−/A+ change the size, ✕ stops.\n\n"
+                + "3. Open the TikTok LIVE. English subtitles appear in a black subtitle bar over TikTok. Drag it to the bottom, pinch with two fingers to make it wider (the text grows with it), swipe it off the screen to stop.\n\n"
                 + "If it says no sound is reaching the app, TikTok is blocking direct capture on your phone: stop, choose "
                 + "\"Microphone\", turn the TikTok volume up (no headphones) and start again.\n\n"
                 + "Speech recognition uses your phone's Google speech service. If Ukrainian isn't recognised, install or update the "
@@ -273,20 +273,29 @@ public class MainActivity extends Activity {
         pipStatus.setGravity(Gravity.CENTER_HORIZONTAL);
         pipView.addView(pipStatus);
         pipCaptions = text("", 15, Color.WHITE);
-        pipCaptions.setGravity(Gravity.CENTER_HORIZONTAL);
-        pipView.addView(pipCaptions);
+        pipCaptions.setGravity(Gravity.CENTER);
+        pipCaptions.setTypeface(Typeface.DEFAULT_BOLD);
+        // text grows/shrinks to fill the bar as the user pinches it bigger or smaller
+        pipCaptions.setAutoSizeTextTypeUniformWithConfiguration(8, 60, 1, TypedValue.COMPLEX_UNIT_SP);
+        pipView.addView(pipCaptions, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
     private final CaptionService.Sink sink = new CaptionService.Sink() {
         @Override public void show(final CharSequence captions, final String status) {
             runOnUiThread(new Runnable() {
-                @Override public void run() { pipCaptions.setText(captions); pipStatus.setText(status); }
+                @Override public void run() {
+                    pipCaptions.setText(captions);
+                    // only show the status line when something needs attention
+                    boolean ok = status == null || status.startsWith("●");
+                    pipStatus.setText(ok ? "" : status);
+                    pipStatus.setVisibility(ok ? View.GONE : View.VISIBLE);
+                }
             });
         }
     };
 
     private PictureInPictureParams pipParams() {
-        return new PictureInPictureParams.Builder().setAspectRatio(new Rational(2, 1)).build();
+        return new PictureInPictureParams.Builder().setAspectRatio(new Rational(239, 100)).build();
     }
 
     private boolean enterPip() {
@@ -361,10 +370,6 @@ public class MainActivity extends Activity {
         }
         if (!need.isEmpty()) { requestPermissions(need.toArray(new String[0]), REQ_PERMS); return; }
 
-        if (!Settings.canDrawOverlays(this) && !prefs.getBoolean("usePip", false)) {
-            overlaySetup();
-            return;
-        }
 
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             new AlertDialog.Builder(this)
