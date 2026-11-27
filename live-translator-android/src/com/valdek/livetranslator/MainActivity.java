@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     private SeekBar size;
     private TextView sizeLabel, linesLabel;
     private SeekBar linesBar;
-    private Button startBtn;
+    private Button startBtn, setupBtn;
     private boolean pendingStart, resumed;
     private ScrollView mainView;
     private LinearLayout pipView;
@@ -190,6 +190,13 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams big = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58));
         big.topMargin = dp(22);
         col.addView(startBtn, big);
+        startBtn.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                prefs.edit().putBoolean("usePip", false).apply();
+                if (!CaptionService.running) overlaySetup();
+                return true;
+            }
+        });
         startBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (CaptionService.running) {
@@ -207,6 +214,15 @@ public class MainActivity extends Activity {
         row.topMargin = dp(10);
         col.addView(tiktok, row);
         tiktok.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { openTikTok(); } });
+
+        setupBtn = button("Set up subtitles over TikTok", 0xFF1F6FEB);
+        setupBtn.setTextSize(14);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        sp.topMargin = dp(10);
+        col.addView(setupBtn, sp);
+        setupBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { prefs.edit().putBoolean("usePip", false).apply(); overlaySetup(); }
+        });
 
         LinearLayout tr = new LinearLayout(this);
         Button share = button("Share transcript", 0xFF2A2F3A), clear = button("Clear transcript", 0xFF2A2F3A);
@@ -314,6 +330,7 @@ public class MainActivity extends Activity {
 
     private void updateButton() {
         if (startBtn == null) return;
+        setupBtn.setVisibility(Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
         boolean on = CaptionService.running;
         startBtn.setText(on ? "Stop" : "Start");
         ((GradientDrawable) startBtn.getBackground()).setColor(on ? 0xFF3A4150 : 0xFFFE2C55);
@@ -345,25 +362,7 @@ public class MainActivity extends Activity {
         if (!need.isEmpty()) { requestPermissions(need.toArray(new String[0]), REQ_PERMS); return; }
 
         if (!Settings.canDrawOverlays(this) && !prefs.getBoolean("usePip", false)) {
-            new AlertDialog.Builder(this)
-                    .setTitle("How to show the subtitles?")
-                    .setMessage("Picture-in-picture: the subtitles appear in a small window over TikTok that you can move and "
-                            + "resize with two fingers. Works on every phone, no extra permission.\n\n"
-                            + "Floating box: needs \"Display over other apps\", which many phones block for apps not from the Play Store.")
-                    .setPositiveButton("Picture-in-picture", new android.content.DialogInterface.OnClickListener() {
-                        @Override public void onClick(android.content.DialogInterface d, int w) {
-                            prefs.edit().putBoolean("usePip", true).apply();
-                            begin();
-                        }
-                    })
-                    .setNeutralButton("Floating box", new android.content.DialogInterface.OnClickListener() {
-                        @Override public void onClick(android.content.DialogInterface d, int w) {
-                            pendingStart = true;
-                            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-                        }
-                    })
-                    .setNegativeButton("Cancel", null)
-                    .show();
+            overlaySetup();
             return;
         }
 
@@ -382,6 +381,36 @@ public class MainActivity extends Activity {
         } else {
             launchService("mic", 0, null);
         }
+    }
+
+    /** Guides the user through unlocking "Display over other apps", which Android restricts for apps not from the Play Store. */
+    private void overlaySetup() {
+        new AlertDialog.Builder(this)
+                .setTitle("Subtitles over TikTok — one-time setup")
+                .setMessage("Android blocks \"Display over other apps\" for apps installed from a file. Unlock it once:\n\n"
+                        + "1. Tap \"Allow display\" below and try to switch it on. If it says \"App was denied access\" / "
+                        + "\"Restricted setting\", tap Close and come back here.\n\n"
+                        + "2. Tap \"App info\". On that screen tap ⋮ (top right corner) → \"Allow restricted settings\" "
+                        + "and confirm with your PIN or fingerprint.\n\n"
+                        + "3. Tap \"Allow display\" again and switch it on. Then tap Start.")
+                .setPositiveButton("Allow display", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        pendingStart = true;
+                        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                    }
+                })
+                .setNeutralButton("App info", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                    }
+                })
+                .setNegativeButton("Use small window", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        prefs.edit().putBoolean("usePip", true).apply();
+                        begin();
+                    }
+                })
+                .show();
     }
 
     @Override public void onRequestPermissionsResult(int req, String[] perms, int[] results) {
