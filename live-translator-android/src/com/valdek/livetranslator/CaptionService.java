@@ -155,6 +155,7 @@ public class CaptionService extends Service {
         }
         running = true;
         lastTranscript = "";
+        muteBeeps(true);
         if (android.provider.Settings.canDrawOverlays(this)) showOverlay();
 
         useVosk = direct && Models.ready(this, from);
@@ -211,6 +212,7 @@ public class CaptionService extends Service {
 
     @Override public void onDestroy() {
         running = false;
+        muteBeeps(false);
         main.removeCallbacksAndMessages(null);
         lastCaptions = ""; lastStatus = "Stopped";
         Sink k = sink;
@@ -228,6 +230,19 @@ public class CaptionService extends Service {
         if (overlay != null) { try { wm.removeView(overlay); } catch (Exception ignored) { } overlay = null; }
         net.shutdownNow();
         super.onDestroy();
+    }
+
+    private boolean beepsMuted;
+
+    /** The speech recognizer beeps on the notification/system streams each time it starts; mute those (not media). */
+    private void muteBeeps(boolean mute) {
+        if (mute == beepsMuted) return;
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        int dir = mute ? android.media.AudioManager.ADJUST_MUTE : android.media.AudioManager.ADJUST_UNMUTE;
+        for (int stream : new int[] { android.media.AudioManager.STREAM_NOTIFICATION, android.media.AudioManager.STREAM_SYSTEM }) {
+            try { am.adjustStreamVolume(stream, dir, 0); } catch (Exception ignored) { }
+        }
+        beepsMuted = mute;
     }
 
     // ---------------------------------------------------------------- notification
@@ -424,6 +439,11 @@ public class CaptionService extends Service {
         i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
         i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
         i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L);
+        if (!direct && Build.VERSION.SDK_INT >= 33) {
+            // one long continuous session (results per sentence via onSegmentResults): no restarts, no beeps, no lost words
+            i.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS);
+            i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60L * 60 * 1000);
+        }
         if (direct && record != null) {
             try {
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
@@ -473,6 +493,19 @@ public class CaptionService extends Service {
         @Override public void onEvent(int t, Bundle b) { }
 
         @Override public void onPartialResults(Bundle b) { handlePartial(first(b)); }
+
+        // continuous (segmented) session: one result per sentence, the session keeps listening
+        @Override public void onSegmentResults(Bundle b) {
+            quickErrors = 0;
+            String t = first(b);
+            if (t != null && !t.trim().isEmpty()) onFinal(t.trim());
+            else { interim = null; render(); }
+        }
+
+        @Override public void onEndOfSegmentedSession() {
+            endSession();
+            restart(0);
+        }
 
         @Override public void onResults(Bundle b) {
             endSession();
