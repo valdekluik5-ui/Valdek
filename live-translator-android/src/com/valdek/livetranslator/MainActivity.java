@@ -56,11 +56,14 @@ public class MainActivity extends Activity {
     private SeekBar size;
     private TextView sizeLabel, linesLabel;
     private SeekBar linesBar;
-    private Button startBtn, setupBtn;
+    private Button startBtn, setupBtn, tiktokBtn;
     private boolean pendingStart, resumed;
     private ScrollView mainView;
     private LinearLayout pipView;
     private TextView pipCaptions, pipStatus;
+    private ScrollView liveView;
+    private TextView liveText;
+    private boolean showingLive;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -73,6 +76,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (CaptionService.running && !showingLive && !isInPictureInPictureMode()) showLive();
         updateButton();
         if (pendingStart && Settings.canDrawOverlays(this)) { pendingStart = false; begin(); }
     }
@@ -139,11 +143,11 @@ public class MainActivity extends Activity {
         directBtn.setTextColor(Color.WHITE);
         directBtn.setEnabled(Build.VERSION.SDK_INT >= 33);
         micBtn = new RadioButton(this);
-        micBtn.setText("Microphone (play TikTok out loud)");
+        micBtn.setText("Microphone — Google speech recognition, like Google Translate");
         micBtn.setTextColor(Color.WHITE);
-        group.addView(directBtn);
         group.addView(micBtn);
-        boolean direct = Build.VERSION.SDK_INT >= 33 && "direct".equals(prefs.getString("mode", "direct"));
+        group.addView(directBtn);
+        boolean direct = Build.VERSION.SDK_INT >= 33 && "direct".equals(prefs.getString("mode2", "mic"));
         directBtn.setId(View.generateViewId());
         micBtn.setId(View.generateViewId());
         group.check(direct ? directBtn.getId() : micBtn.getId());
@@ -193,8 +197,7 @@ public class MainActivity extends Activity {
         startBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (CaptionService.running) {
-                    startService(new Intent(MainActivity.this, CaptionService.class).setAction(CaptionService.ACTION_STOP));
-                    startBtn.postDelayed(new Runnable() { @Override public void run() { updateButton(); } }, 300);
+                    stopTranslating();
                 } else {
                     saveSettings();
                     begin();
@@ -202,11 +205,14 @@ public class MainActivity extends Activity {
             }
         });
 
-        Button tiktok = button("Open TikTok", 0xFF2A2F3A);
+        tiktokBtn = button("Open TikTok", 0xFF2A2F3A);
+        Button tiktok = tiktokBtn;
         LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
         row.topMargin = dp(10);
         col.addView(tiktok, row);
-        tiktok.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { openTikTok(); } });
+        tiktok.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (CaptionService.running) showLive(); else openTikTok(); }
+        });
 
         setupBtn = button("Optional: movable subtitle box (needs permission)", 0xFF2A2F3A);
         setupBtn.setTextSize(14);
@@ -254,6 +260,61 @@ public class MainActivity extends Activity {
         mainView = scroll;
         setContentView(scroll);
         buildPipView();
+        buildLiveView();
+    }
+
+    // ---------------------------------------------------------------- translation-only screen (for split screen)
+
+    private static final String SPLIT_HELP = "Put TikTok above this:\n\nOpen Recent apps, tap the menu (⋮) on the TikTok "
+            + "card → Split screen, then choose Live Translator for the other half.\n\nThe English translation appears here.";
+
+    private void buildLiveView() {
+        liveView = new ScrollView(this);
+        liveView.setBackgroundColor(0xFF0E1116);
+        liveView.setFillViewport(true);
+        liveText = text(SPLIT_HELP, 30, Color.WHITE);
+        liveText.setLineSpacing(0, 1.12f);
+        liveText.setPadding(dp(22), dp(18), dp(22), dp(28));
+        liveText.setGravity(Gravity.BOTTOM);
+        liveView.addView(liveText, new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
+        liveText.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setItems(new String[] { "Stop translating", "Settings", "Bigger text", "Smaller text" },
+                                new android.content.DialogInterface.OnClickListener() {
+                                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                                        if (which == 0) stopTranslating();
+                                        else if (which == 1) showSettings();
+                                        else liveText.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                                                liveText.getTextSize() * (which == 2 ? 1.15f : 0.87f));
+                                    }
+                                })
+                        .show();
+                return true;
+            }
+        });
+    }
+
+    private void showLive() {
+        showingLive = true;
+        setContentView(liveView);
+        CaptionService.attach(sink);
+    }
+
+    private void showSettings() {
+        showingLive = false;
+        setContentView(mainView);
+        updateButton();
+    }
+
+    private void stopTranslating() {
+        startService(new Intent(this, CaptionService.class).setAction(CaptionService.ACTION_STOP));
+        showSettings();
+        startBtn.postDelayed(new Runnable() { @Override public void run() { updateButton(); } }, 300);
+    }
+
+    @Override public void onBackPressed() {
+        if (showingLive) showSettings(); else super.onBackPressed();
     }
 
     // ---------------------------------------------------------------- picture-in-picture subtitles
@@ -276,12 +337,15 @@ public class MainActivity extends Activity {
     }
 
     private final CaptionService.Sink sink = new CaptionService.Sink() {
-        @Override public void show(final CharSequence captions, final String status) {
+        @Override public void show(final CharSequence captions, final CharSequence transcript, final String status) {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     pipCaptions.setText(captions);
-                    // only show the status line when something needs attention
                     pipStatus.setText(status == null ? "" : status);
+                    if (transcript.length() > 0) {
+                        liveText.setText(transcript);
+                        liveView.post(new Runnable() { @Override public void run() { liveView.fullScroll(View.FOCUS_DOWN); } });
+                    }
                 }
             });
         }
@@ -306,9 +370,7 @@ public class MainActivity extends Activity {
             setContentView(pipView);
             CaptionService.attach(sink);
         } else {
-            CaptionService.attach(null);
-            setContentView(mainView);
-            updateButton();
+            if (CaptionService.running) showLive(); else { CaptionService.attach(null); showSettings(); }
             // closing the picture-in-picture window (instead of expanding it) stops the subtitles
             mainView.postDelayed(new Runnable() {
                 @Override public void run() {
@@ -322,7 +384,7 @@ public class MainActivity extends Activity {
     @Override protected void onUserLeaveHint() {
         super.onUserLeaveHint();
         // going Home while subtitles run without the overlay: keep them visible in picture-in-picture
-        if (CaptionService.running && !Settings.canDrawOverlays(this)) enterPip();
+        if (CaptionService.running && !Settings.canDrawOverlays(this) && !isInMultiWindowMode()) enterPip();
     }
 
     private void updateLabels() {
@@ -333,6 +395,7 @@ public class MainActivity extends Activity {
     private void updateButton() {
         if (startBtn == null) return;
         setupBtn.setVisibility(Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
+        tiktokBtn.setText(CaptionService.running ? "Show translation" : "Open TikTok");
         boolean on = CaptionService.running;
         startBtn.setText(on ? "Stop" : "Start");
         ((GradientDrawable) startBtn.getBackground()).setColor(on ? 0xFF3A4150 : 0xFFFE2C55);
@@ -340,7 +403,7 @@ public class MainActivity extends Activity {
 
     private void saveSettings() {
         prefs.edit()
-                .putString("mode", directBtn.isChecked() ? "direct" : "mic")
+                .putString("mode2", directBtn.isChecked() ? "direct" : "mic")
                 .putString("lang", SPEAK[speakSpin.getSelectedItemPosition()][1])
                 .putString("to", TARGET[targetSpin.getSelectedItemPosition()][1])
                 .putInt("size", size.getProgress() + 12)
@@ -494,16 +557,28 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, CaptionService.class).putExtra(CaptionService.EXTRA_MODE, mode);
         if (data != null) i.putExtra(CaptionService.EXTRA_RESULT_CODE, code).putExtra(CaptionService.EXTRA_RESULT_DATA, data);
         startForegroundService(i);
-        // open TikTok only once the service is up: Android 14+ lets it use the microphone only if started while this app is visible
-        final boolean pip = !Settings.canDrawOverlays(this);
+        liveText.setText(SPLIT_HELP);
+        showLive();
+        // with the overlay allowed, subtitles float over TikTok; otherwise use split screen: TikTok + this translation screen
+        final boolean overlay = Settings.canDrawOverlays(this);
         startBtn.postDelayed(new Runnable() {
             @Override public void run() {
                 updateButton();
                 if (!CaptionService.running) return;
-                if (pip && !enterPip()) return;
-                startBtn.postDelayed(new Runnable() { @Override public void run() { openTikTok(); } }, pip ? 600 : 0);
+                if (overlay) openTikTok(); else openTikTokSplit();
             }
         }, 1200);
+    }
+
+    /** Asks Android to open TikTok next to this app in split screen (works on most phones with Android 12+). */
+    private void openTikTokSplit() {
+        for (String pkg : TIKTOK_PACKAGES) {
+            Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (i == null) continue;
+            i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            try { startActivity(i); } catch (Exception ignored) { }
+            return;
+        }
     }
 
     private void openTikTok() {

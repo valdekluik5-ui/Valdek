@@ -72,11 +72,11 @@ public class CaptionService extends Service {
     static volatile boolean running;
 
     /** Receives the subtitles when they are shown in the app's picture-in-picture window instead of the overlay. */
-    interface Sink { void show(CharSequence captions, String status); }
+    interface Sink { void show(CharSequence captions, CharSequence transcript, String status); }
     static volatile Sink sink;
-    private static CharSequence lastCaptions = "";
+    private static CharSequence lastCaptions = "", lastTranscript = "";
     private static String lastStatus = "Starting…";
-    static void attach(Sink s) { sink = s; if (s != null) s.show(lastCaptions, lastStatus); }
+    static void attach(Sink s) { sink = s; if (s != null) s.show(lastCaptions, lastTranscript, lastStatus); }
 
     private static final int SAMPLE_RATE = 16000;
     private static final int NOTIF_ID = 1;
@@ -118,6 +118,7 @@ public class CaptionService extends Service {
     // captions
     private static final class Line { String src, dst; }
     private final List<Line> lines = new ArrayList<>();
+    private final List<Line> history = new ArrayList<>();   // not cleared after silence
     private Line interim;
     private String hint;
     private long interimSeq;
@@ -153,9 +154,10 @@ public class CaptionService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
+        lastTranscript = "";
         if (android.provider.Settings.canDrawOverlays(this)) showOverlay();
 
-        useVosk = Models.ready(this, from);
+        useVosk = direct && Models.ready(this, from);
         if (direct) {
             Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
             int code = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -212,7 +214,7 @@ public class CaptionService extends Service {
         main.removeCallbacksAndMessages(null);
         lastCaptions = ""; lastStatus = "Stopped";
         Sink k = sink;
-        if (k != null) k.show("", "Stopped — open the app to start again");
+        if (k != null) k.show("", lastTranscript, "Stopped");
         endSession();
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
         if (captureThread != null) captureThread.interrupt();
@@ -564,6 +566,8 @@ public class CaptionService extends Service {
         interim = null;
         lines.add(line);
         while (lines.size() > 10) lines.remove(0);
+        history.add(line);
+        while (history.size() > 60) history.remove(0);
         render();
         net.execute(new Runnable() {
             @Override public void run() {
@@ -599,7 +603,7 @@ public class CaptionService extends Service {
         lastStatus = s;
         if (statusView != null) statusView.setText(s);
         Sink k = sink;
-        if (k != null) k.show(lastCaptions, s);
+        if (k != null) k.show(lastCaptions, lastTranscript, s);
     }
 
     private void setHint(String h) { hint = h; render(); }
@@ -635,9 +639,24 @@ public class CaptionService extends Service {
         lastCaptions = sb;
         if (captionView != null) captionView.setText(sb);
         Sink k = sink;
-        if (k != null) k.show(sb, lastStatus);
+        lastTranscript = transcriptText();
+        if (k != null) k.show(sb, lastTranscript, lastStatus);
         main.removeCallbacks(fade);
         if (fadeSec > 0 && (!lines.isEmpty() || interim != null)) main.postDelayed(fade, fadeSec * 1000L);
+    }
+
+    /** The running translation for the full-screen (split screen) view: recent sentences, newest last. */
+    private CharSequence transcriptText() {
+        StringBuilder t = new StringBuilder();
+        List<Line> all = new ArrayList<>(history);
+        if (interim != null) all.add(interim);
+        for (Line l : all) {
+            if (l.dst == null || l.dst.trim().isEmpty()) continue;
+            if (t.length() > 0) t.append(' ');
+            t.append(l.dst.trim());
+        }
+        if (hint != null) t.append(t.length() > 0 ? "\n\n" : "").append("⚠ ").append(hint);
+        return t.toString();
     }
 
     private int maxChars() {
