@@ -74,7 +74,14 @@
 <div class="app">
   <aside class="controls">
     <h1>🎙️ Live Translator</h1>
-    <p class="sub">Speak Ukrainian — live English captions for TikTok LIVE.</p>
+    <p class="sub">English subtitles for Ukrainian TikTok LIVE streams.</p>
+
+    <label style="margin-top:0">Listen to</label>
+    <select id="source">
+      <option value="tab" selected>A TikTok LIVE I'm watching (browser tab)</option>
+      <option value="mic">My microphone (I'm the streamer)</option>
+    </select>
+
 
     <button id="startBtn" class="primary">▶ Start translating</button>
     <div class="status" id="status"><span class="dot" id="dot"></span>Ready. Use Chrome or Edge.</div>
@@ -83,8 +90,9 @@
       <button id="overlayBtn" title="Hide controls, show only captions">🖥 Overlay mode</button>
       <button id="clearBtn">🧹 Clear</button>
     </div>
+    <button id="pipBtn" style="width:100%;margin-top:8px">📌 Float subtitles over TikTok</button>
 
-    <label>I speak</label>
+    <label>Language spoken</label>
     <select id="srcLang">
       <option value="uk-UA" selected>Ukrainian</option>
       <option value="ru-RU">Russian</option>
@@ -105,8 +113,8 @@
       <option value="et">Estonian</option>
     </select>
 
-    <label class="check"><input type="checkbox" id="showSrc" checked> Show original Ukrainian above</label>
-    <label class="check"><input type="checkbox" id="showInterim" checked> Translate while I'm still talking</label>
+    <label class="check"><input type="checkbox" id="showSrc" checked> Show original text above</label>
+    <label class="check"><input type="checkbox" id="showInterim" checked> Translate while they're still talking</label>
 
     <label>Text size: <span id="sizeVal">44</span>px</label>
     <input type="range" id="size" min="20" max="96" value="44">
@@ -158,15 +166,25 @@
     </details>
 
     <details open>
-      <summary>How to use with TikTok LIVE</summary>
+      <summary>How to use</summary>
       <div class="help">
+        <p><b>Watching a TikTok LIVE (on a PC):</b></p>
         <ol>
-          <li>Open this page in <b>Chrome</b> or <b>Edge</b> on your PC. Click <b>Start</b> and allow the microphone. It uses your computer's default mic — set the right one in Windows Sound settings (or Chrome → Settings → Privacy → Site settings → Microphone).</li>
+          <li>In <b>Chrome</b> or <b>Edge</b>, open the live on <b>tiktok.com</b> in one tab and this page in another tab.</li>
+          <li>Here, choose <i>Listen to: A TikTok LIVE I'm watching</i> and click <b>Start</b>.</li>
+          <li>Chrome asks what to share: open the <b>Chrome tab</b> list, pick the <b>TikTok</b> tab and keep <b>“Also share tab audio”</b> switched <b>on</b>. Click Share. You'll still hear the stream as normal.</li>
+          <li>Click <b>📌 Float subtitles over TikTok</b> and switch back to the TikTok tab. The subtitle window stays on top — drag and resize it over the video.</li>
+        </ol>
+        <p>On a phone this can't work — the TikTok app doesn't let other apps hear its sound. Watch on a PC instead.</p>
+        <p><b>Streaming yourself and want English captions for viewers:</b></p>
+        <ol>
+          <li>Choose <i>Listen to: My microphone</i>. Click <b>Start</b> and allow the microphone. It uses your computer's default mic — set the right one in Windows Sound settings (or Chrome → Settings → Privacy → Site settings → Microphone).</li>
           <li>Click <b>Overlay mode</b> (press <b>Esc</b> to come back). Make the window the shape you want.</li>
           <li>In <b>TikTok LIVE Studio</b>: <i>Add source → Window capture</i> → pick this browser window. Right-click the source → <i>Filters / Chroma key</i> → green. In <b>OBS</b>: <i>Window Capture</i> + <i>Chroma Key</i> filter.</li>
           <li>Put the captions over your camera. Speak naturally — short sentences translate best.</li>
         </ol>
         <p><b>Tips:</b> Keep the browser window visible (not minimised) or Chrome may pause it. Don't capture it with an OBS <i>Browser source</i> — that can't hear the microphone. Translation is done by Google Translate, so you need internet.</p>
+        <p>If tab listening fails, update Chrome. As a fallback, route the PC's sound into the microphone input (Windows “Stereo Mix”, or the free VB-Cable) and use <i>My microphone</i>.</p>
         <p>Shortcuts: <b>Space</b> start/stop · <b>O</b> overlay · <b>C</b> clear · <b>Esc</b> exit overlay.</p>
       </div>
     </details>
@@ -184,10 +202,12 @@
 (() => {
   const $ = id => document.getElementById(id);
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const stageEl = $('stage'), captionsEl = $('captions');
+  let pipWin = null;
 
   // ---------- settings ----------
   const KEY = 'live-translator-settings';
-  const fields = ['srcLang','dstLang','showSrc','showInterim','size','lines','fade','style','pos','bgPreset','bgColor','capColor','srcColor'];
+  const fields = ['source','srcLang','dstLang','showSrc','showInterim','size','lines','fade','style','pos','bgPreset','bgColor','capColor','srcColor'];
   function loadSettings() {
     let s = {};
     try { s = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) {}
@@ -210,7 +230,8 @@
     root.setProperty('--stage-bg', $('bgColor').value);
     root.setProperty('--cap-color', $('capColor').value);
     root.setProperty('--cap-src-color', $('srcColor').value);
-    const stage = $('stage');
+    if (pipWin) pipWin.document.documentElement.setAttribute('style', document.documentElement.getAttribute('style') || '');
+    const stage = stageEl;
     stage.className = 'stage pos-' + $('pos').value + ' style-' + $('style').value;
     render();
     saveSettings();
@@ -218,6 +239,7 @@
   loadSettings();
   fields.forEach(f => $(f).addEventListener('input', () => {
     if (f === 'bgColor') $('bgPreset').value = 'custom';
+    if (f === 'source' && running) { stop(); }
     if (f === 'srcLang' && running) { restartSoon = true; try { rec.stop(); } catch (e) {} }
     applySettings();
   }));
@@ -264,7 +286,7 @@
     const items = finals.slice();
     if (interim && (interim.en || interim.src)) items.push({ ...interim, interim: true });
     const shown = items.slice(-max);
-    const box = $('captions');
+    const box = captionsEl;
     if (!shown.length) { box.innerHTML = running ? '' : '<div class="placeholder">Captions appear here</div>'; return; }
     const showSrc = $('showSrc').checked;
     box.innerHTML = shown.map(it =>
@@ -329,7 +351,7 @@
     r.continuous = true;
     r.interimResults = true;
     r.maxAlternatives = 1;
-    r.onstart = () => setStatus('Listening… speak now');
+    r.onstart = () => setStatus(audioTrack ? 'Listening to the TikTok tab…' : 'Listening… speak now');
     r.onresult = e => {
       let interimText = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -356,7 +378,7 @@
     };
     r.onend = () => {
       // Chrome ends sessions after silence or ~60s; keep going while running.
-      if (running) setTimeout(() => { if (running) { try { rec = makeRec(); rec.start(); } catch (e) {} } }, restartSoon ? 50 : 250);
+      if (running) setTimeout(() => { if (running) { try { startRec(); } catch (e) {} } }, restartSoon ? 50 : 250);
       restartSoon = false;
     };
     return r;
@@ -368,17 +390,55 @@
     if (!running) setStatus('Stopped.');
   }
 
-  function start() {
-    if (!SR) { setStatus('This browser has no speech recognition. Please open the page in Google Chrome or Microsoft Edge.', true); return; }
-    running = true; updateBtn();
-    setStatus('Starting microphone…');
+  let capture = null, audioTrack = null;
+
+  function startRec() {
     rec = makeRec();
-    try { rec.start(); } catch (e) { setStatus('Could not start: ' + e.message, true); }
+    if (audioTrack) rec.start(audioTrack); else rec.start();
+  }
+
+  async function start() {
+    if (!SR) { setStatus('This browser has no speech recognition. Please open the page in Google Chrome or Microsoft Edge.', true); return; }
+    if ($('source').value === 'tab') {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) { setStatus('Tab sharing is not available in this browser. Use Chrome or Edge on a PC.', true); return; }
+      setStatus('Pick the TikTok tab and keep “Also share tab audio” on…');
+      try {
+        capture = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          preferCurrentTab: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'include', systemAudio: 'include'
+        });
+      } catch (e) { setStatus('Sharing was cancelled.', true); return; }
+      audioTrack = capture.getAudioTracks()[0] || null;
+      capture.getVideoTracks().forEach(t => t.enabled = false);
+      if (!audioTrack) {
+        capture.getTracks().forEach(t => t.stop()); capture = null;
+        setStatus('No sound was shared. Click Start again, choose the TikTok tab under “Chrome tab”, and switch on “Also share tab audio”.', true);
+        return;
+      }
+      audioTrack.addEventListener('ended', () => { if (running) { stop(); setStatus('Tab sharing ended.'); } });
+    } else {
+      audioTrack = null;
+    }
+    running = true; updateBtn();
+    setStatus(audioTrack ? 'Connecting to the tab…' : 'Starting microphone…');
+    try { startRec(); }
+    catch (e) {
+      running = false; updateBtn(); releaseCapture();
+      setStatus(audioTrack
+        ? 'This browser version cannot listen to a tab. Update Chrome/Edge, or use the Stereo Mix fallback in “How to use”.'
+        : 'Could not start: ' + e.message, true);
+    }
     render();
+  }
+  function releaseCapture() {
+    if (capture) capture.getTracks().forEach(t => t.stop());
+    capture = null; audioTrack = null;
   }
   function stop() {
     running = false;
     try { rec && rec.stop(); } catch (e) {}
+    releaseCapture();
     interim = null; render(); updateBtn();
   }
 
@@ -387,6 +447,25 @@
   $('clearBtn').onclick = () => { finals = []; interim = null; render(); };
   const setOverlay = on => document.body.classList.toggle('overlay', on);
   $('overlayBtn').onclick = () => setOverlay(true);
+  $('pipBtn').onclick = async () => {
+    if (pipWin) { pipWin.close(); return; }
+    if (!('documentPictureInPicture' in window)) { setStatus('Floating window needs a recent Chrome or Edge. Use Overlay mode and place this window over TikTok instead.', true); return; }
+    try {
+      pipWin = await documentPictureInPicture.requestWindow({ width: 720, height: 220 });
+    } catch (e) { setStatus('Could not open floating window: ' + e.message, true); return; }
+    document.querySelectorAll('style').forEach(st => pipWin.document.head.appendChild(st.cloneNode(true)));
+    pipWin.document.documentElement.setAttribute('style', document.documentElement.getAttribute('style') || '');
+    pipWin.document.body.style.cssText = 'margin:0;height:100vh;display:flex;';
+    const stage = stageEl, home = stage.parentNode;
+    stage.style.flex = '1'; stage.style.padding = '12px';
+    pipWin.document.body.appendChild(stage);
+    $('pipBtn').textContent = '📌 Close floating subtitles';
+    pipWin.addEventListener('pagehide', () => {
+      stage.style.flex = ''; stage.style.padding = '';
+      home.appendChild(stage); pipWin = null;
+      $('pipBtn').textContent = '📌 Float subtitles over TikTok';
+    });
+  };
   $('exitBtn').onclick = () => setOverlay(false);
   function transcriptText() { return transcript.map(x => '[' + x.t + ']\n' + x.src + '\n' + x.en + '\n').join('\n'); }
   $('downloadBtn').onclick = () => {
