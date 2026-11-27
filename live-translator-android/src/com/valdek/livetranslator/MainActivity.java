@@ -53,7 +53,6 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private RadioButton directBtn, micBtn;
     private Spinner speakSpin, targetSpin;
-    private CheckBox showSrc;
     private SeekBar size;
     private TextView sizeLabel, linesLabel;
     private SeekBar linesBar;
@@ -158,12 +157,6 @@ public class MainActivity extends Activity {
         targetSpin = spinner(TARGET, prefs.getString("to", "en"));
         col.addView(targetSpin);
 
-        showSrc = new CheckBox(this);
-        showSrc.setText("Also show the original text");
-        showSrc.setTextColor(Color.WHITE);
-        showSrc.setChecked(prefs.getBoolean("showSrc", true));
-        showSrc.setPadding(0, dp(8), 0, 0);
-        col.addView(showSrc);
 
         sizeLabel = label(col, "");
         size = new SeekBar(this);
@@ -334,7 +327,7 @@ public class MainActivity extends Activity {
 
     private void updateLabels() {
         sizeLabel.setText("Subtitle size: " + (size.getProgress() + 12));
-        linesLabel.setText("Sentences on screen: " + (linesBar.getProgress() + 1));
+        linesLabel.setText("Subtitle lines: " + (linesBar.getProgress() + 1));
     }
 
     private void updateButton() {
@@ -350,7 +343,6 @@ public class MainActivity extends Activity {
                 .putString("mode", directBtn.isChecked() ? "direct" : "mic")
                 .putString("lang", SPEAK[speakSpin.getSelectedItemPosition()][1])
                 .putString("to", TARGET[targetSpin.getSelectedItemPosition()][1])
-                .putBoolean("showSrc", showSrc.isChecked())
                 .putInt("size", size.getProgress() + 12)
                 .putInt("lines", linesBar.getProgress() + 1)
                 .apply();

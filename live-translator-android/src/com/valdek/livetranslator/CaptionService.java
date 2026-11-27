@@ -80,7 +80,7 @@ public class CaptionService extends Service {
 
     // settings
     private String recLang = "uk-UA", from = "uk", to = "en";
-    private boolean direct, showSrc = true;
+    private boolean direct;
     private int maxLines = 2, fadeSec = 8;
     private float textSp = 22;
 
@@ -89,6 +89,7 @@ public class CaptionService extends Service {
     private AudioRecord record;
     private Thread captureThread;
     private volatile OutputStream pipeOut;
+    private OutputStream pipeWriter;  // kept for closing after pipeOut is detached at end of speech
     private ParcelFileDescriptor pipeRead;
     private volatile long lastSoundAt;
 
@@ -122,7 +123,6 @@ public class CaptionService extends Service {
         recLang = p.getString("lang", "uk-UA");
         from = recLang.split("-")[0];
         to = p.getString("to", "en");
-        showSrc = p.getBoolean("showSrc", true);
         textSp = p.getInt("size", 22);
         maxLines = p.getInt("lines", 2);
         fadeSec = p.getInt("fade", 8);
@@ -218,6 +218,9 @@ public class CaptionService extends Service {
         captureThread = new Thread(new Runnable() {
             @Override public void run() {
                 byte[] buf = new byte[3200]; // 100 ms
+                byte[] ring = new byte[SAMPLE_RATE * 2 * 2]; // last 2 s (fits the 64 KB pipe without blocking) heard while no session was reading
+                int ringPos = 0, ringLen = 0;
+                OutputStream lastOut = null;
                 while (running && !Thread.currentThread().isInterrupted()) {
                     int n = record.read(buf, 0, buf.length);
                     if (n <= 0) continue;
@@ -228,9 +231,22 @@ public class CaptionService extends Service {
                     }
                     if (peak > 300) lastSoundAt = System.currentTimeMillis();
                     OutputStream out = pipeOut;
-                    if (out != null) {
-                        try { out.write(buf, 0, n); } catch (IOException e) { pipeOut = null; }
+                    if (out == null) {
+                        for (int i = 0; i < n; i++) { ring[ringPos] = buf[i]; ringPos = (ringPos + 1) % ring.length; }
+                        ringLen = Math.min(ring.length, ringLen + n);
+                    } else {
+                        try {
+                            if (out != lastOut && ringLen > 0) {   // new session: first feed it what it missed
+                                int start = (ringPos - ringLen + ring.length) % ring.length;
+                                int first = Math.min(ringLen, ring.length - start);
+                                out.write(ring, start, first);
+                                if (ringLen > first) out.write(ring, 0, ringLen - first);
+                            }
+                            ringLen = 0;
+                            out.write(buf, 0, n);
+                        } catch (IOException e) { if (pipeOut == out) pipeOut = null; }
                     }
+                    lastOut = out;
                 }
             }
         }, "capture");
@@ -270,7 +286,8 @@ public class CaptionService extends Service {
             try {
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
                 pipeRead = pipe[0];
-                pipeOut = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+                pipeWriter = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+                pipeOut = pipeWriter;
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0]);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
@@ -291,8 +308,9 @@ public class CaptionService extends Service {
 
     private void endSession() {
         listening = false;
-        OutputStream out = pipeOut;
         pipeOut = null;
+        OutputStream out = pipeWriter;
+        pipeWriter = null;
         if (out != null) { try { out.close(); } catch (IOException ignored) { } }
         if (pipeRead != null) { try { pipeRead.close(); } catch (IOException ignored) { } pipeRead = null; }
     }
@@ -306,7 +324,7 @@ public class CaptionService extends Service {
         @Override public void onBeginningOfSpeech() { }
         @Override public void onRmsChanged(float v) { }
         @Override public void onBufferReceived(byte[] b) { }
-        @Override public void onEndOfSpeech() { }
+        @Override public void onEndOfSpeech() { pipeOut = null; }
         @Override public void onEvent(int t, Bundle b) { }
 
         @Override public void onPartialResults(Bundle b) {
@@ -324,7 +342,7 @@ public class CaptionService extends Service {
             String t = first(b);
             if (t != null && !t.trim().isEmpty()) onFinal(t.trim());
             else interim = null;
-            restart(50);
+            restart(0);
         }
 
         @Override public void onError(int error) {
@@ -346,7 +364,7 @@ public class CaptionService extends Service {
                     && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
             quickErrors = quick ? quickErrors + 1 : 0;
             if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) setStatus("Network problem — retrying…");
-            restart(quickErrors > 3 ? Math.min(5000, 500L * quickErrors) : 150);
+            restart(quickErrors > 3 ? Math.min(2000, 300L * quickErrors) : 30);
         }
     };
 
@@ -358,29 +376,37 @@ public class CaptionService extends Service {
 
     // ---------------------------------------------------------------- translation
 
+    private boolean interimInFlight, interimDirty;
+
     private void queueInterimTranslation() {
-        if (interimQueued) return;
+        interimDirty = true;
+        if (interimInFlight || interimQueued) return;
         interimQueued = true;
-        main.postDelayed(new Runnable() {
-            @Override public void run() {
-                interimQueued = false;
-                if (interim == null || interim.src == null) return;
-                final Line target = interim;
-                final String text = target.src;
-                final long seq = ++interimSeq;
-                net.execute(new Runnable() {
-                    @Override public void run() {
-                        final String out = Translator.translate(text, from, to);
-                        main.post(new Runnable() {
-                            @Override public void run() {
-                                if (out != null && seq == interimSeq && interim == target) { target.dst = out; render(); }
-                            }
-                        });
-                    }
-                });
-            }
-        }, 500);
+        main.postDelayed(runInterim, 250);
     }
+
+    private final Runnable runInterim = new Runnable() {
+        @Override public void run() {
+            interimQueued = false;
+            if (interim == null || interim.src == null) return;
+            interimDirty = false;
+            interimInFlight = true;
+            final Line target = interim;
+            final String text = target.src;
+            net.execute(new Runnable() {
+                @Override public void run() {
+                    final String out = Translator.translate(text, from, to);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            interimInFlight = false;
+                            if (out != null && interim == target) { target.dst = out; render(); }
+                            if (interimDirty && interim != null) queueInterimTranslation();
+                        }
+                    });
+                }
+            });
+        }
+    };
 
     private void onFinal(final String text) {
         interimSeq++;
@@ -420,6 +446,7 @@ public class CaptionService extends Service {
     };
 
     private void setStatus(String s) {
+        if (s != null && s.startsWith("●")) s = "● LIVE";
         lastStatus = s;
         if (statusView != null) statusView.setText(s);
         Sink k = sink;
@@ -429,23 +456,26 @@ public class CaptionService extends Service {
     private void setHint(String h) { hint = h; render(); }
 
     private void render() {
-        SpannableStringBuilder sb = new SpannableStringBuilder();
+        StringBuilder text = new StringBuilder();
         List<Line> shown = new ArrayList<>(lines);
         if (interim != null) shown.add(interim);
         int startAt = Math.max(0, shown.size() - Math.max(1, maxLines));
         for (int k = startAt; k < shown.size(); k++) {
-            Line l = shown.get(k);
-            if (sb.length() > 0) sb.append("\n");
-            if (showSrc && l.src != null) {
-                int s = sb.length();
-                sb.append(l.src).append("\n");
-                sb.setSpan(new ForegroundColorSpan(0xFFFFE066), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                sb.setSpan(new RelativeSizeSpan(0.68f), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-            int s = sb.length();
-            sb.append(l.dst != null ? l.dst : "…");
-            sb.setSpan(new StyleSpan(Typeface.BOLD), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            String d = shown.get(k).dst;
+            if (d == null || d.trim().isEmpty()) continue;
+            if (text.length() > 0) text.append(' ');
+            text.append(d.trim());
         }
+        // keep only the newest words (about the chosen number of lines), so long speech scrolls like live captions
+        int max = maxChars();
+        if (text.length() > max) {
+            int cut = text.length() - max;
+            int sp = text.indexOf(" ", cut);
+            text.delete(0, sp > 0 && sp < text.length() - 1 ? sp + 1 : cut);
+            text.insert(0, "…");
+        }
+        SpannableStringBuilder sb = new SpannableStringBuilder(text);
+        sb.setSpan(new StyleSpan(Typeface.BOLD), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         if (hint != null) {
             if (sb.length() > 0) sb.append("\n");
             int s = sb.length();
@@ -453,17 +483,19 @@ public class CaptionService extends Service {
             sb.setSpan(new ForegroundColorSpan(0xFFFF8A8A), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.setSpan(new RelativeSizeSpan(0.6f), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        if (sb.length() == 0) {
-            sb.append("Waiting for speech…");
-            sb.setSpan(new ForegroundColorSpan(0x99FFFFFF), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.setSpan(new RelativeSizeSpan(0.7f), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
         lastCaptions = sb;
         if (captionView != null) captionView.setText(sb);
         Sink k = sink;
         if (k != null) k.show(sb, lastStatus);
         main.removeCallbacks(fade);
         if (fadeSec > 0 && (!lines.isEmpty() || interim != null)) main.postDelayed(fade, fadeSec * 1000L);
+    }
+
+    private int maxChars() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, textSp, dm);
+        int perLine = (int) (dm.widthPixels * 0.9f / (px * 0.55f));
+        return Math.max(30, perLine * Math.max(1, maxLines));
     }
 
     private int dp(float v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
@@ -475,15 +507,12 @@ public class CaptionService extends Service {
         overlay = new LinearLayout(this);
         overlay.setOrientation(LinearLayout.VERTICAL);
         overlay.setPadding(dp(12), dp(6), dp(12), dp(10));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xCC000000);
-        bg.setCornerRadius(dp(16));
-        overlay.setBackground(bg);
 
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         statusView = new TextView(this);
-        statusView.setTextColor(0x99FFFFFF);
+        statusView.setTextColor(0xCCFFFFFF);
+        statusView.setShadowLayer(3, 0, 1, Color.BLACK);
         statusView.setTextSize(11);
         statusView.setText("Starting…  (drag to move)");
         header.addView(statusView, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -494,11 +523,11 @@ public class CaptionService extends Service {
         header.addView(smaller); header.addView(bigger); header.addView(close);
         overlay.addView(header);
 
-        captionView = new TextView(this);
+        captionView = new OutlineTextView(this, dp(4));
         captionView.setTextColor(Color.WHITE);
         captionView.setTextSize(textSp);
         captionView.setGravity(Gravity.CENTER_HORIZONTAL);
-        captionView.setShadowLayer(4, 0, 2, Color.BLACK);
+        captionView.setShadowLayer(6, 0, 2, Color.BLACK);
         captionView.setLineSpacing(0, 1.05f);
         overlay.addView(captionView);
 
@@ -543,6 +572,8 @@ public class CaptionService extends Service {
         t.setText(label);
         t.setTextColor(Color.WHITE);
         t.setTextSize(15);
+        t.setShadowLayer(4, 0, 1, Color.BLACK);
+        t.setAlpha(0.75f);
         t.setPadding(dp(10), dp(4), dp(10), dp(4));
         return t;
     }
