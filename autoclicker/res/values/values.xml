@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Fast Clicker</string>
-    <string name="service_desc">Fast Clicker taps the screen at the points you place, at the speed you set. It reads nothing on the screen and only taps while you have pressed play.</string>
     <color name="bg">#101418</color>
     <color name="accent">#FF5A36</color>
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">

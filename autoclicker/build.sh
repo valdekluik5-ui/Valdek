@@ -9,12 +9,21 @@ BT="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 VERSION_CODE="${VERSION_CODE:-1}"; VERSION_NAME="${VERSION_NAME:-1.0}"
 
-rm -rf build && mkdir -p build/classes
+SHIZUKU=13.1.5
+
+rm -rf build && mkdir -p build/classes build/gen build/libs
+# Shizuku client library (Maven Central): the classes.jar inside each .aar
+for lib in api provider aidl shared; do
+  curl -sSfL -o "build/libs/$lib.aar" "https://repo1.maven.org/maven2/dev/rikka/shizuku/$lib/$SHIZUKU/$lib-$SHIZUKU.aar"
+  unzip -p "build/libs/$lib.aar" classes.jar > "build/libs/$lib.jar"
+done
+LIBS=$(ls build/libs/*.jar | tr '\n' ':')
+
 "$BT/aapt2" compile --dir res -o build/res.zip
-"$BT/aapt2" link -o build/linked.apk -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip \
+"$BT/aapt2" link -o build/linked.apk -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip --java build/gen \
   --min-sdk-version 24 --target-sdk-version 34 --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
-javac --release 8 -nowarn -classpath "$ANDROID_JAR" -d build/classes $(find src -name '*.java')
-"$BT/d8" --release --min-api 24 --lib "$ANDROID_JAR" --output build $(find build/classes -name '*.class')
+javac --release 8 -nowarn -classpath "$ANDROID_JAR:$LIBS" -d build/classes $(find src build/gen -name '*.java')
+"$BT/d8" --release --min-api 24 --lib "$ANDROID_JAR" --output build $(find build/classes -name '*.class') build/libs/*.jar
 cp build/linked.apk build/unaligned.apk
 (cd build && zip -q -X unaligned.apk classes.dex)
 "$BT/zipalign" -p -f 4 build/unaligned.apk build/aligned.apk

@@ -1,83 +1,142 @@
 package com.valdek.autoclicker;
 
-import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.GestureDescription;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import android.view.accessibility.AccessibilityEvent;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
+
+import rikka.shizuku.Shizuku;
 
 /**
- * Taps the screen through accessibility gestures. Floating controls: a panel (play/stop, add/remove a target,
- * settings, close) and numbered targets you drag onto the spots to tap. Targets are tapped in order, round and round.
- *
- * Speed: each dispatched gesture carries up to 20 taps (the platform's stroke limit), spaced by the hold time
- * plus the interval, so the per-gesture overhead is paid once per 20 taps instead of once per tap.
+ * Floating controls (panel + numbered targets) drawn over other apps. The taps themselves are made by
+ * {@link TapService} inside Shizuku; this service only tells it where and how fast, and shows the count.
  */
-public class ClickService extends AccessibilityService {
-    static ClickService instance;
-
+public class OverlayService extends Service {
+    static OverlayService instance;
     static final String PREFS = "settings";
     static final int MAX_TARGETS = 10;
-    private static final int MAX_STROKES = 20;
+    private static final String CHANNEL = "controls";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Random random = new Random();
     private WindowManager wm;
     private LinearLayout panel;
-    private WindowManager.LayoutParams panelParams;
     private TextView playButton, counter;
     private final List<View> targets = new ArrayList<>();
     private final List<WindowManager.LayoutParams> targetParams = new ArrayList<>();
 
-    private boolean running;
-    private int nextTarget;
-    private long clicks, limit;
-    private int intervalMs, holdMs, jitterPx;
-    private long stopAt;
-    private int generation; // bumped on every start/stop so stale gesture callbacks are ignored
+    private Shizuku.UserServiceArgs serviceArgs;
+    private Tapper tapper;
+    private boolean running, startWhenConnected;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (binder == null || !binder.pingBinder()) return;
+            tapper = new Tapper(binder);
+            if (startWhenConnected) { startWhenConnected = false; start(); }
+        }
+        @Override public void onServiceDisconnected(ComponentName name) {
+            tapper = null;
+            setStopped();
+        }
+    };
+
+    private final Runnable poll = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long[] s = tapper == null ? null : tapper.status();
+            if (s == null) { setStopped(); return; }
+            long c = s[0];
+            counter.setText(c >= 10000 ? (c / 1000) + "k" : String.valueOf(c));
+            if (s[1] == 0) { setStopped(); return; }
+            handler.postDelayed(this, 250);
+        }
+    };
+
+    @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
-    protected void onServiceConnected() {
+    public void onCreate() {
+        super.onCreate();
         instance = this;
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        startForeground(1, notification());
         showOverlay();
+        bindTapService();
     }
 
-    @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
-
-    @Override public void onInterrupt() { stop(); }
-
     @Override
-    public boolean onUnbind(Intent intent) {
-        stop();
-        hideOverlay();
-        instance = null;
-        return super.onUnbind(intent);
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        showOverlay();
+        bindTapService();
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         stop();
-        hideOverlay();
+        removeOverlay();
+        try {
+            if (serviceArgs != null && Shizuku.pingBinder()) Shizuku.unbindUserService(serviceArgs, connection, true);
+        } catch (Throwable ignored) { }
         instance = null;
         super.onDestroy();
+    }
+
+    private Notification notification() {
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Floating controls", NotificationManager.IMPORTANCE_LOW));
+            b = new Notification.Builder(this, CHANNEL);
+        } else {
+            b = new Notification.Builder(this);
+        }
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return b.setSmallIcon(R.drawable.ic_notif)
+                .setContentTitle("Fast Clicker")
+                .setContentText("Floating controls are on. Tap to open settings.")
+                .setContentIntent(open)
+                .setOngoing(true)
+                .build();
+    }
+
+    private void bindTapService() {
+        if (tapper != null && tapper.alive()) return;
+        try {
+            if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return;
+            int version = 1;
+            try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionCode; } catch (Exception ignored) { }
+            serviceArgs = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), TapService.class.getName()))
+                    .daemon(false).processNameSuffix("taps").debuggable(false).version(version);
+            Shizuku.bindUserService(serviceArgs, connection);
+        } catch (Throwable t) {
+            toast("Could not connect to Shizuku: " + t.getMessage());
+        }
     }
 
     // ---------------------------------------------------------------- overlay
@@ -86,20 +145,20 @@ public class ClickService extends AccessibilityService {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
+    @SuppressWarnings("deprecation")
     private WindowManager.LayoutParams overlayParams() {
+        int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.LEFT;
         return p;
     }
 
-    boolean isOverlayShown() { return panel != null; }
-
-    void showOverlay() {
-        if (panel != null || wm == null) return;
+    private void showOverlay() {
+        if (panel != null) return;
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -129,7 +188,7 @@ public class ClickService extends AccessibilityService {
             stop();
             startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         });
-        close.setOnClickListener(v -> hideOverlay());
+        close.setOnClickListener(v -> stopSelf());
 
         panel.addView(handle);
         panel.addView(playButton);
@@ -139,17 +198,15 @@ public class ClickService extends AccessibilityService {
         panel.addView(settings);
         panel.addView(close);
 
-        panelParams = overlayParams();
-        panelParams.x = 0;
-        panelParams.y = getResources().getDisplayMetrics().heightPixels / 4;
-        makeDraggable(handle, panel, panelParams);
-        wm.addView(panel, panelParams);
+        WindowManager.LayoutParams pp = overlayParams();
+        pp.x = 0;
+        pp.y = getResources().getDisplayMetrics().heightPixels / 4;
+        makeDraggable(handle, panel, pp);
+        wm.addView(panel, pp);
         addTarget();
     }
 
-    void hideOverlay() {
-        stop();
-        if (wm == null) return;
+    private void removeOverlay() {
         for (View t : targets) safeRemove(t);
         targets.clear();
         targetParams.clear();
@@ -219,6 +276,9 @@ public class ClickService extends AccessibilityService {
                         p.y = startY + (int) (e.getRawY() - downY);
                         try { wm.updateViewLayout(window, p); } catch (RuntimeException ignored) { }
                         return true;
+                    case MotionEvent.ACTION_UP:
+                        v.performClick();
+                        return true;
                     default:
                         return true;
                 }
@@ -226,46 +286,79 @@ public class ClickService extends AccessibilityService {
         });
     }
 
-    /** While clicking, taps must pass through the targets to the app below, so they stop catching touches. */
+    /**
+     * While tapping, taps must reach the app under the targets: the target windows stop catching touches and
+     * drop to half opacity (Android 12+ blocks touches that pass through overlays more opaque than 80%).
+     */
     private void setTargetsTouchable(boolean touchable) {
         for (int i = 0; i < targets.size(); i++) {
             WindowManager.LayoutParams p = targetParams.get(i);
             if (touchable) p.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             else p.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            targets.get(i).setAlpha(touchable ? 1f : 0.45f);
+            p.alpha = touchable ? 1f : 0.5f;
             try { wm.updateViewLayout(targets.get(i), p); } catch (RuntimeException ignored) { }
         }
     }
 
-    // ---------------------------------------------------------------- clicking
+    // ---------------------------------------------------------------- tapping
 
-    void start() {
+    private void start() {
         if (running || targets.isEmpty()) return;
+        if (tapper == null || !tapper.alive()) {
+            tapper = null;
+            if (!Shizuku.pingBinder()) { toast("Shizuku is not running. Open Shizuku and press Start."); return; }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                toast("Allow Fast Clicker in Shizuku first (open Fast Clicker settings).");
+                return;
+            }
+            startWhenConnected = true;
+            bindTapService();
+            toast("Connecting to Shizuku…");
+            return;
+        }
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        intervalMs = Math.max(0, sp.getInt("interval", 10));
-        holdMs = Math.max(1, sp.getInt("hold", 1));
-        limit = Math.max(0, sp.getInt("count", 0));
-        jitterPx = Math.max(0, sp.getInt("jitter", 0));
-        int minutes = Math.max(0, sp.getInt("minutes", 0));
-        stopAt = minutes > 0 ? System.currentTimeMillis() + minutes * 60_000L : 0;
+        int interval = Math.max(0, sp.getInt("interval", 10));
+        int hold = Math.max(0, sp.getInt("hold", 1));
+        int jitter = Math.max(0, sp.getInt("jitter", 0));
+        long limit = Math.max(0, sp.getInt("count", 0));
+        long duration = Math.max(0, sp.getInt("minutes", 0)) * 60_000L;
+
+        int[] xy = new int[targets.size() * 2];
+        int[] loc = new int[2];
+        for (int i = 0; i < targets.size(); i++) {
+            View t = targets.get(i);
+            t.getLocationOnScreen(loc);
+            xy[2 * i] = loc[0] + t.getWidth() / 2;
+            xy[2 * i + 1] = loc[1] + t.getHeight() / 2;
+        }
 
         running = true;
-        generation++;
-        clicks = 0;
-        nextTarget = 0;
         counter.setText("0");
         playButton.setText("■");
         playButton.setTextColor(0xFFFF6B6B);
         setTargetsTouchable(false);
-        final int gen = generation;
-        handler.postDelayed(() -> dispatchBatch(gen), 150); // let the layout change settle before the first tap
+        // give the window change a moment to apply before the first tap lands
+        final Tapper tp = tapper;
+        handler.postDelayed(() -> {
+            if (!running) return;
+            if (!tp.start(xy, interval, hold, jitter, limit, duration)) {
+                toast("Shizuku could not tap. Restart Shizuku and try again.");
+                setStopped();
+                return;
+            }
+            handler.postDelayed(poll, 250);
+        }, 150);
     }
 
-    void stop() {
+    private void stop() {
         if (!running) return;
+        if (tapper != null) tapper.stop();
+        setStopped();
+    }
+
+    private void setStopped() {
         running = false;
-        generation++;
-        handler.removeCallbacksAndMessages(null);
+        handler.removeCallbacks(poll);
         if (playButton != null) {
             playButton.setText("▶");
             playButton.setTextColor(0xFF3DDC84);
@@ -273,51 +366,7 @@ public class ClickService extends AccessibilityService {
         setTargetsTouchable(true);
     }
 
-    private void dispatchBatch(final int gen) {
-        if (!running || gen != generation) return;
-        if (stopAt > 0 && System.currentTimeMillis() >= stopAt) { stop(); return; }
-
-        int[][] points = new int[targets.size()][];
-        int[] loc = new int[2];
-        for (int i = 0; i < targets.size(); i++) {
-            View t = targets.get(i);
-            t.getLocationOnScreen(loc);
-            points[i] = new int[] { loc[0] + t.getWidth() / 2, loc[1] + t.getHeight() / 2 };
-        }
-
-        int strokes = MAX_STROKES;
-        if (limit > 0) strokes = (int) Math.min(strokes, limit - clicks);
-        // with long intervals one tap per gesture keeps stop instant and the gesture well under the length limit
-        if (intervalMs >= 250) strokes = 1;
-        if (strokes <= 0) { stop(); return; }
-
-        GestureDescription.Builder g = new GestureDescription.Builder();
-        long period = holdMs + Math.max(1, intervalMs); // at least 1 ms between one tap's lift and the next press
-        for (int s = 0; s < strokes; s++) {
-            int[] pt = points[nextTarget];
-            nextTarget = (nextTarget + 1) % points.length;
-            float x = pt[0], y = pt[1];
-            if (jitterPx > 0) {
-                x += random.nextInt(2 * jitterPx + 1) - jitterPx;
-                y += random.nextInt(2 * jitterPx + 1) - jitterPx;
-            }
-            Path path = new Path();
-            path.moveTo(Math.max(0, x), Math.max(0, y));
-            g.addStroke(new GestureDescription.StrokeDescription(path, s * period, holdMs));
-        }
-        final int sent = strokes;
-        GestureResultCallback cb = new GestureResultCallback() {
-            @Override public void onCompleted(GestureDescription d) { afterBatch(gen, sent); }
-            @Override public void onCancelled(GestureDescription d) { afterBatch(gen, 0); }
-        };
-        if (!dispatchGesture(g.build(), cb, null)) stop();
-    }
-
-    private void afterBatch(int gen, int sent) {
-        if (!running || gen != generation) return;
-        clicks += sent;
-        counter.setText(clicks >= 10000 ? (clicks / 1000) + "k" : String.valueOf(clicks));
-        if (limit > 0 && clicks >= limit) { stop(); return; }
-        handler.postDelayed(() -> dispatchBatch(gen), intervalMs);
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
     }
 }
