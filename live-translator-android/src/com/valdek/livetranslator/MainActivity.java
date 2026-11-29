@@ -164,7 +164,7 @@ public class MainActivity extends Activity {
         sizeLabel = label(col, "");
         size = new SeekBar(this);
         size.setMax(36);  // 12..48 sp
-        size.setProgress(prefs.getInt("size", 22) - 12);
+        size.setProgress(prefs.getInt("size2", 15) - 12);
         col.addView(size);
 
         linesLabel = label(col, "");
@@ -271,7 +271,7 @@ public class MainActivity extends Activity {
         liveView = new ScrollView(this);
         liveView.setBackgroundColor(0xFF0E1116);
         liveView.setFillViewport(true);
-        liveText = text(SPLIT_HELP, prefs.getInt("liveSize", 18), Color.WHITE);
+        liveText = text(SPLIT_HELP, prefs.getInt("liveSize2", 15), Color.WHITE);
         liveText.setLineSpacing(0, 1.12f);
         liveText.setPadding(dp(22), dp(18), dp(22), dp(28));
         liveText.setGravity(Gravity.BOTTOM);
@@ -285,8 +285,8 @@ public class MainActivity extends Activity {
                                         if (which == 0) stopTranslating();
                                         else if (which == 1) showSettings();
                                         else {
-                                            int sp = Math.max(12, Math.min(40, prefs.getInt("liveSize", 18) + (which == 2 ? 2 : -2)));
-                                            prefs.edit().putInt("liveSize", sp).apply();
+                                            int sp = Math.max(12, Math.min(40, prefs.getInt("liveSize2", 15) + (which == 2 ? 2 : -2)));
+                                            prefs.edit().putInt("liveSize2", sp).apply();
                                             liveText.setTextSize(sp);
                                         }
                                     }
@@ -334,7 +334,7 @@ public class MainActivity extends Activity {
         pipCaptions.setGravity(Gravity.CENTER);
         pipCaptions.setTypeface(Typeface.DEFAULT_BOLD);
         // text grows/shrinks to fill the bar as the user pinches it bigger or smaller
-        pipCaptions.setAutoSizeTextTypeUniformWithConfiguration(8, 60, 1, TypedValue.COMPLEX_UNIT_SP);
+        pipCaptions.setAutoSizeTextTypeUniformWithConfiguration(7, 16, 1, TypedValue.COMPLEX_UNIT_SP);
         pipView.addView(pipCaptions, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
@@ -408,7 +408,7 @@ public class MainActivity extends Activity {
                 .putString("mode2", directBtn.isChecked() ? "direct" : "mic")
                 .putString("lang", SPEAK[speakSpin.getSelectedItemPosition()][1])
                 .putString("to2", TARGET[targetSpin.getSelectedItemPosition()][1])
-                .putInt("size", size.getProgress() + 12)
+                .putInt("size2", size.getProgress() + 12)
                 .putInt("lines", linesBar.getProgress() + 1)
                 .apply();
     }

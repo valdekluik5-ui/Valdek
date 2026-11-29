@@ -141,7 +141,7 @@ public class CaptionService extends Service {
         recLang = p.getString("lang", "uk-UA");
         from = recLang.split("-")[0];
         to = p.getString("to2", "et");
-        textSp = p.getInt("size", 22);
+        textSp = p.getInt("size2", 15);
         maxLines = p.getInt("lines", 2);
         fadeSec = p.getInt("fade", 8);
         direct = "direct".equals(intent.getStringExtra(EXTRA_MODE)) && Build.VERSION.SDK_INT >= 33;
@@ -787,6 +787,6 @@ public class CaptionService extends Service {
     private void resize(int delta) {
         textSp = Math.max(12, Math.min(48, textSp + delta));
         captionView.setTextSize(textSp);
-        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("size", (int) textSp).apply();
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("size2", (int) textSp).apply();
     }
 }
