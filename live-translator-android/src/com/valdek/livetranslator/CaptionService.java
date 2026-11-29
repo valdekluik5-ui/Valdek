@@ -567,7 +567,7 @@ public class CaptionService extends Service {
         interimDirty = true;
         if (interimInFlight || interimQueued) return;
         interimQueued = true;
-        main.postDelayed(runInterim, 700);
+        main.postDelayed(runInterim, 400);
     }
 
     private final Runnable runInterim = new Runnable() {

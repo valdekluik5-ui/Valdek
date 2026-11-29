@@ -271,7 +271,7 @@ public class MainActivity extends Activity {
         liveView = new ScrollView(this);
         liveView.setBackgroundColor(0xFF0E1116);
         liveView.setFillViewport(true);
-        liveText = text(SPLIT_HELP, 30, Color.WHITE);
+        liveText = text(SPLIT_HELP, prefs.getInt("liveSize", 18), Color.WHITE);
         liveText.setLineSpacing(0, 1.12f);
         liveText.setPadding(dp(22), dp(18), dp(22), dp(28));
         liveText.setGravity(Gravity.BOTTOM);
@@ -284,8 +284,11 @@ public class MainActivity extends Activity {
                                     @Override public void onClick(android.content.DialogInterface d, int which) {
                                         if (which == 0) stopTranslating();
                                         else if (which == 1) showSettings();
-                                        else liveText.setTextSize(TypedValue.COMPLEX_UNIT_PX,
-                                                liveText.getTextSize() * (which == 2 ? 1.15f : 0.87f));
+                                        else {
+                                            int sp = Math.max(12, Math.min(40, prefs.getInt("liveSize", 18) + (which == 2 ? 2 : -2)));
+                                            prefs.edit().putInt("liveSize", sp).apply();
+                                            liveText.setTextSize(sp);
+                                        }
                                     }
                                 })
                         .show();
