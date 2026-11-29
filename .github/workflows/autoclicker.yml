@@ -1,7 +1,12 @@
 name: Fast Clicker APK
 
-# Runs only when started by hand (Actions tab -> Fast Clicker APK -> Run workflow).
+# A push that changes the app builds the APK and keeps it as a private build artifact.
+# A public release is made only when the workflow is started by hand (Actions -> Fast Clicker APK -> Run workflow).
 on:
+  push:
+    paths:
+      - "autoclicker/**"
+      - ".github/workflows/autoclicker.yml"
   workflow_dispatch:
 
 permissions:
@@ -42,6 +47,7 @@ jobs:
           path: autoclicker/build/FastClicker.apk
 
       - name: Release
+        if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: fast-clicker-${{ github.run_number }}

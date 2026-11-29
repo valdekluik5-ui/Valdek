@@ -9,8 +9,8 @@ accessibility service, and its floating controls use the accessibility overlay.
 
 ## Get the APK
 
-Start the "Fast Clicker APK" workflow by hand (GitHub → Actions → Fast Clicker APK → Run workflow, on this
-branch). It builds the APK, keeps it as a build artifact, and publishes a release "Fast Clicker 1.0.N" with
+Every push that changes `autoclicker/` builds the APK and keeps it as a private artifact named "FastClicker" on
+the run's page in the Actions tab. Starting the workflow by hand also publishes a public release "Fast Clicker 1.0.N" with
 `FastClicker.apk` attached.
 
 ## Build locally
