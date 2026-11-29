@@ -410,9 +410,9 @@ public class CaptionService extends Service {
         main.removeCallbacks(gFlush);
         String tail = chunk.trim();
         boolean end = tail.endsWith(".") || tail.endsWith("?") || tail.endsWith("!") || tail.endsWith("…");
-        if (end || cur.split("\\s+").length >= 18) { flushGemini(); return; }
+        if (end || cur.split("\\s+").length >= 12) { flushGemini(); return; }
         handlePartial(cur);
-        main.postDelayed(gFlush, 1200);   // a short pause also ends the sentence
+        main.postDelayed(gFlush, 700);    // a short pause also ends the sentence
     }
 
     private void flushGemini() {
@@ -626,7 +626,7 @@ public class CaptionService extends Service {
         interimDirty = true;
         if (interimInFlight || interimQueued) return;
         interimQueued = true;
-        main.postDelayed(runInterim, 400);
+        main.postDelayed(runInterim, 150);
     }
 
     private final Runnable runInterim = new Runnable() {

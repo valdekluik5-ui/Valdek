@@ -150,6 +150,12 @@ final class GeminiLive {
                 setup.put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject()
                         .put("text", "You are a silent listener in a live stream. Never answer or comment; if you must reply, reply with a single space."))));
                 setup.put("contextWindowCompression", new JSONObject().put("slidingWindow", new JSONObject()));
+                // react to speech quickly: short silences end a phrase, so its transcription is sent sooner
+                setup.put("realtimeInputConfig", new JSONObject().put("automaticActivityDetection", new JSONObject()
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        .put("prefixPaddingMs", 20)
+                        .put("silenceDurationMs", 300)));
             }
             return new JSONObject().put("setup", setup).toString();
         } catch (Exception e) {
