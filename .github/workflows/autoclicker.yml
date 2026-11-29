@@ -1,0 +1,54 @@
+name: Fast Clicker APK
+
+# Runs only when started by hand (Actions tab -> Fast Clicker APK -> Run workflow).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK packages
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" >/dev/null
+
+      # Optional: save a PKCS12 keystore (alias "fastclicker") as base64 in the repository secret
+      # FASTCLICKER_KEYSTORE and its password in FASTCLICKER_KEYPASS, so every build installs over the last one.
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.FASTCLICKER_KEYSTORE }}
+        run: |
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ks.p12"; echo "KEYSTORE=$RUNNER_TEMP/ks.p12" >> "$GITHUB_ENV"; fi
+
+      - name: Build
+        env:
+          KEYPASS: ${{ secrets.FASTCLICKER_KEYPASS }}
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: bash autoclicker/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FastClicker
+          path: autoclicker/build/FastClicker.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fast-clicker-${{ github.run_number }}
+          name: Fast Clicker 1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: false
+          files: autoclicker/build/FastClicker.apk
+          body: |
+            Download **FastClicker.apk** below on your Android phone (Android 7.0 or newer), open it and allow
+            installing from this source. Then open Fast Clicker and turn it on in Accessibility settings.

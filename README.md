@@ -9,6 +9,7 @@ Projects built with Claude.
 - `launchpad/` — Dragon, a personal earning-path tracker (income, fix & sell, apps, Cyber Shift program)
 - `launchpad-android/` — Dragon as an Android app (APK), built with `build.sh`
 - `dragon-windows/` — Dragon for Windows: the app plus a training browser pane, built with `dotnet build`
+- `autoclicker/` — Fast Clicker, an Android auto clicker (APK built by a manual GitHub Actions run, see its README)
 
 ## Sync, backups and updates (5.9)
 
