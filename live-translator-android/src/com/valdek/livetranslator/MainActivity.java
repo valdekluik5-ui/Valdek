@@ -63,7 +63,7 @@ public class MainActivity extends Activity {
     private TextView pipCaptions, pipStatus;
     private ScrollView liveView;
     private TextView liveText;
-    private boolean showingLive;
+    private boolean showingLive, gotText;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -293,16 +293,19 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- translation-only screen (for split screen)
 
     private static final String SPLIT_HELP = "Put TikTok above this:\n\nOpen Recent apps, tap the menu (⋮) on the TikTok "
-            + "card → Split screen, then choose Live Translator for the other half.\n\nThe English translation appears here.";
+            + "card → Split screen, then choose Live Translator for the other half.\n\nThen drag the divider down so this part is "
+            + "a thin strip at the bottom — the subtitles appear here.";
 
     private void buildLiveView() {
         liveView = new ScrollView(this);
-        liveView.setBackgroundColor(0xFF0E1116);
+        liveView.setBackgroundColor(0xFF000000);
         liveView.setFillViewport(true);
         liveText = text(SPLIT_HELP, prefs.getInt("liveSize2", 15), Color.WHITE);
-        liveText.setLineSpacing(0, 1.12f);
-        liveText.setPadding(dp(22), dp(18), dp(22), dp(28));
-        liveText.setGravity(Gravity.BOTTOM);
+        // movie-style subtitles: the newest one or two lines, centred at the bottom
+        liveText.setLineSpacing(0, 1.08f);
+        liveText.setPadding(dp(14), dp(6), dp(14), dp(10));
+        liveText.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        liveText.setTypeface(Typeface.DEFAULT_BOLD);
         liveView.addView(liveText, new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
         liveText.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
@@ -372,10 +375,8 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     pipCaptions.setText(captions);
                     pipStatus.setText(status == null ? "" : status);
-                    if (transcript.length() > 0) {
-                        liveText.setText(transcript);
-                        liveView.post(new Runnable() { @Override public void run() { liveView.fullScroll(View.FOCUS_DOWN); } });
-                    }
+                    if (captions.length() > 0) gotText = true;
+                    if (gotText) liveText.setText(captions);
                 }
             });
         }
@@ -590,6 +591,7 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, CaptionService.class).putExtra(CaptionService.EXTRA_MODE, mode);
         if (data != null) i.putExtra(CaptionService.EXTRA_RESULT_CODE, code).putExtra(CaptionService.EXTRA_RESULT_DATA, data);
         startForegroundService(i);
+        gotText = false;
         liveText.setText(SPLIT_HELP);
         showLive();
         // with the overlay allowed, subtitles float over TikTok; otherwise use split screen: TikTok + this translation screen

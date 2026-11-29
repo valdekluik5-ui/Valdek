@@ -806,7 +806,7 @@ public class CaptionService extends Service {
         lp.gravity = Gravity.TOP | Gravity.START;
         SharedPreferences p = getSharedPreferences("settings", MODE_PRIVATE);
         lp.x = p.getInt("x", (int) (dm.widthPixels * 0.03f));
-        lp.y = p.getInt("y", (int) (dm.heightPixels * 0.55f));
+        lp.y = p.getInt("y2", (int) (dm.heightPixels * 0.80f));   // bottom of the screen, like film subtitles
 
         View.OnTouchListener drag = new View.OnTouchListener() {
             float sx, sy; int ox, oy;
@@ -817,7 +817,7 @@ public class CaptionService extends Service {
                         lp.x = ox + (int) (e.getRawX() - sx); lp.y = oy + (int) (e.getRawY() - sy);
                         wm.updateViewLayout(overlay, lp); return true;
                     case MotionEvent.ACTION_UP:
-                        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("x", lp.x).putInt("y", lp.y).apply();
+                        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("x", lp.x).putInt("y2", lp.y).apply();
                         return true;
                 }
                 return false;
