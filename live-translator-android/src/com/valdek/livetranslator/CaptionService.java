@@ -107,6 +107,13 @@ public class CaptionService extends Service {
     private org.vosk.Model voskModel;
     private volatile org.vosk.Recognizer vosk;
     private String lastPartial = "";
+
+    // Gemini Live: cloud speech recognition streamed word by word (needs the user's free API key)
+    private boolean useGemini;
+    private GeminiLive gemini;
+    private String geminiModel = "";
+    private final StringBuilder gSentence = new StringBuilder();
+    private final Runnable gFlush = new Runnable() { @Override public void run() { flushGemini(); } };
     private int chunk;
     private volatile long lastSoundAt;
 
@@ -159,7 +166,9 @@ public class CaptionService extends Service {
         muteBeeps(true);
         if (android.provider.Settings.canDrawOverlays(this)) showOverlay();
 
-        useVosk = direct && Models.ready(this, from);
+        String gemKey = p.getString("geminiKey", "").trim();
+        useGemini = !gemKey.isEmpty();
+        useVosk = !useGemini && direct && Models.ready(this, from);
         if (direct) {
             Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
             int code = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -175,7 +184,15 @@ public class CaptionService extends Service {
                 direct = false;
             }
         }
-        if (useVosk) {
+        if (useGemini) {
+            if (!direct) {
+                try { startCapture(true); }
+                catch (Exception e) { setHint("Microphone failed: " + e.getMessage()); }
+            }
+            setStatus("Connecting to Gemini…");
+            gemini = new GeminiLive(gemKey, p.getString("geminiModels", ""), geminiCallback);
+            gemini.start();
+        } else if (useVosk) {
             if (!direct) {
                 try { startCapture(true); }
                 catch (Exception e) { setHint("Microphone failed: " + e.getMessage()); }
@@ -223,6 +240,7 @@ public class CaptionService extends Service {
         if (captureThread != null) captureThread.interrupt();
         if (captureThread != null) { try { captureThread.join(500); } catch (InterruptedException ignored) { } }
         if (record != null) { try { record.stop(); } catch (Exception ignored) { } record.release(); record = null; }
+        if (gemini != null) { gemini.stop(); gemini = null; }
         org.vosk.Recognizer r = vosk;
         vosk = null;
         if (r != null) { try { r.close(); } catch (Throwable ignored) { } }
@@ -305,6 +323,7 @@ public class CaptionService extends Service {
                         if (s > peak) peak = s;
                     }
                     if (peak > 300) lastSoundAt = System.currentTimeMillis();
+                    if (useGemini) { GeminiLive g = gemini; if (g != null) g.sendAudio(buf, n); continue; }
                     if (useVosk) { voskFeed(buf, n); continue; }
                     FileDescriptor fd = pipeFd;
                     if (fd == null) {
@@ -361,6 +380,46 @@ public class CaptionService extends Service {
 
     private static String json(String s, String key) {
         try { return new org.json.JSONObject(s).optString(key, "").trim(); } catch (Exception e) { return ""; }
+    }
+
+    private final GeminiLive.Callback geminiCallback = new GeminiLive.Callback() {
+        @Override public void onReady(final String model) {
+            main.post(new Runnable() { @Override public void run() { geminiModel = model; setHint(null); setStatus("●"); } });
+        }
+        @Override public void onText(final String chunk) {
+            main.post(new Runnable() { @Override public void run() { onGeminiText(chunk); } });
+        }
+        @Override public void onTurnComplete() {
+            main.post(new Runnable() { @Override public void run() { flushGemini(); } });
+        }
+        @Override public void onFailed(final String message) {
+            main.post(new Runnable() {
+                @Override public void run() { setStatus("Gemini error"); setHint("Gemini: " + message + " — check the API key in the app."); }
+            });
+        }
+        @Override public void onStatus(final String message) {
+            main.post(new Runnable() { @Override public void run() { setStatus(message); } });
+        }
+    };
+
+    /** Gemini sends the transcription in small pieces: build sentences, show them live, finish them at punctuation/pauses. */
+    private void onGeminiText(String chunk) {
+        gSentence.append(chunk);
+        String cur = gSentence.toString().trim();
+        if (cur.isEmpty()) return;
+        main.removeCallbacks(gFlush);
+        String tail = chunk.trim();
+        boolean end = tail.endsWith(".") || tail.endsWith("?") || tail.endsWith("!") || tail.endsWith("…");
+        if (end || cur.split("\\s+").length >= 18) { flushGemini(); return; }
+        handlePartial(cur);
+        main.postDelayed(gFlush, 1200);   // a short pause also ends the sentence
+    }
+
+    private void flushGemini() {
+        main.removeCallbacks(gFlush);
+        String cur = gSentence.toString().trim();
+        gSentence.setLength(0);
+        if (!cur.isEmpty()) onFinal(cur);
     }
 
     private void handlePartial(String t) {
@@ -581,7 +640,7 @@ public class CaptionService extends Service {
             final String text = target.src;
             net.execute(new Runnable() {
                 @Override public void run() {
-                    final String out = Translator.translate(text, from, to);
+                    final String out = Translator.translate(text, useGemini ? "auto" : from, to);
                     main.post(new Runnable() {
                         @Override public void run() {
                             interimInFlight = false;
@@ -607,8 +666,8 @@ public class CaptionService extends Service {
         render();
         netFinal.execute(new Runnable() {
             @Override public void run() {
-                String o = Translator.translate(text, from, to);
-                if (o == null) { try { Thread.sleep(700); } catch (InterruptedException e) { return; } o = Translator.translate(text, from, to); }
+                String o = Translator.translate(text, useGemini ? "auto" : from, to);
+                if (o == null) { try { Thread.sleep(700); } catch (InterruptedException e) { return; } o = Translator.translate(text, useGemini ? "auto" : from, to); }
                 final String out = o;
                 main.post(new Runnable() {
                     @Override public void run() {
@@ -636,7 +695,9 @@ public class CaptionService extends Service {
     };
 
     private void setStatus(String s) {
-        if (s != null && s.startsWith("●"))
+        if (s != null && s.startsWith("●") && useGemini)
+            s = "● LIVE · Gemini · " + (direct ? "TikTok sound" : "MIC");
+        else if (s != null && s.startsWith("●"))
             s = !direct ? "● LIVE · MIC" : mediaIgnored ? "● LIVE · MIC (phone won't take TikTok sound)" : "● LIVE · TikTok sound";
         lastStatus = s;
         if (statusView != null) statusView.setText(s);

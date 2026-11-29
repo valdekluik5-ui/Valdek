@@ -56,6 +56,7 @@ public class MainActivity extends Activity {
     private TextView sizeLabel, linesLabel;
     private SeekBar linesBar;
     private Button startBtn, setupBtn, tiktokBtn;
+    private android.widget.EditText keyField, modelField;
     private boolean pendingStart, resumed;
     private ScrollView mainView;
     private LinearLayout pipView;
@@ -138,11 +139,11 @@ public class MainActivity extends Activity {
         label(col, "Listen to");
         RadioGroup group = new RadioGroup(this);
         directBtn = new RadioButton(this);
-        directBtn.setText(Build.VERSION.SDK_INT >= 33 ? "TikTok sound directly (best)" : "TikTok sound directly (needs Android 13+)");
+        directBtn.setText(Build.VERSION.SDK_INT >= 33 ? "TikTok sound directly — no microphone (best)" : "TikTok sound directly (needs Android 13+)");
         directBtn.setTextColor(Color.WHITE);
         directBtn.setEnabled(Build.VERSION.SDK_INT >= 33);
         micBtn = new RadioButton(this);
-        micBtn.setText("Microphone — Google speech recognition, like Google Translate");
+        micBtn.setText("Microphone (play TikTok out loud)");
         micBtn.setTextColor(Color.WHITE);
         group.addView(micBtn);
         group.addView(directBtn);
@@ -151,6 +152,33 @@ public class MainActivity extends Activity {
         micBtn.setId(View.generateViewId());
         group.check(direct ? directBtn.getId() : micBtn.getId());
         col.addView(group);
+
+        label(col, "Gemini API key (free) — fast word-by-word recognition, any language");
+        keyField = new android.widget.EditText(this);
+        keyField.setSingleLine(true);
+        keyField.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        keyField.setHint("Paste your key here (starts with AIza…)");
+        keyField.setHintTextColor(0xFF6B7280);
+        keyField.setTextColor(Color.WHITE);
+        keyField.setText(prefs.getString("geminiKey", ""));
+        col.addView(keyField);
+        Button getKey = button("Get a free key (Google AI Studio)", 0xFF1F6FEB);
+        getKey.setTextSize(14);
+        LinearLayout.LayoutParams gk = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        gk.topMargin = dp(6);
+        col.addView(getKey, gk);
+        getKey.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")));
+            }
+        });
+        label(col, "Gemini model (advanced — leave as is)");
+        modelField = new android.widget.EditText(this);
+        modelField.setSingleLine(true);
+        modelField.setTextColor(0xFFB8C0CC);
+        modelField.setTextSize(12);
+        modelField.setText(prefs.getString("geminiModels", GeminiLive.DEFAULT_MODELS));
+        col.addView(modelField);
 
         label(col, "Language spoken in the live");
         speakSpin = spinner(SPEAK, prefs.getString("lang", "uk-UA"));
@@ -406,6 +434,8 @@ public class MainActivity extends Activity {
     private void saveSettings() {
         prefs.edit()
                 .putString("mode2", directBtn.isChecked() ? "direct" : "mic")
+                .putString("geminiKey", keyField.getText().toString().trim())
+                .putString("geminiModels", modelField.getText().toString().trim())
                 .putString("lang", SPEAK[speakSpin.getSelectedItemPosition()][1])
                 .putString("to2", TARGET[targetSpin.getSelectedItemPosition()][1])
                 .putInt("size2", size.getProgress() + 12)
@@ -429,12 +459,13 @@ public class MainActivity extends Activity {
 
 
         final String lang = SPEAK[speakSpin.getSelectedItemPosition()][1].split("-")[0];
-        if (Models.urls(lang) != null && !Models.ready(this, lang) && !prefs.getBoolean("skipModel-" + lang, false)) {
+        boolean gemini = !prefs.getString("geminiKey", "").isEmpty();
+        if (!gemini && Models.urls(lang) != null && !Models.ready(this, lang) && !prefs.getBoolean("skipModel-" + lang, false)) {
             askModelDownload(lang);
             return;
         }
 
-        if (!Models.ready(this, lang) && !SpeechRecognizer.isRecognitionAvailable(this)) {
+        if (!gemini && !Models.ready(this, lang) && !SpeechRecognizer.isRecognitionAvailable(this)) {
             new AlertDialog.Builder(this)
                     .setTitle("No speech recognizer")
                     .setMessage("This phone has no speech recognition service. Install or update the Google app from the Play Store, then try again.")
