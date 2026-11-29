@@ -46,6 +46,18 @@ jobs:
           name: FastClicker
           path: autoclicker/build/FastClicker.apk
 
+      # Keeps the latest APK in the branch (autoclicker/dist/) so it can be fetched with git.
+      - name: Save APK to branch
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p autoclicker/dist
+          cp autoclicker/build/FastClicker.apk autoclicker/dist/FastClicker.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add autoclicker/dist/FastClicker.apk
+          git commit -m "Fast Clicker: APK build ${{ github.run_number }} [skip ci]" || exit 0
+          git push origin "HEAD:${{ github.ref_name }}"
+
       - name: Release
         if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
