@@ -19,6 +19,8 @@ if(/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel
 /* service worker makes the app installable in Chrome; it always fetches fresh and only uses the cache offline */
 if('serviceWorker' in navigator&&location.protocol==='https:') addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
 </script>
+<script>/* Open counter: one anonymous ping per app opening, no data about the person. The total is the download count of open.txt in the repo's "opens" release. Only on the published site; never shown in the app. */
+if(location.hostname==='valdekluik5-ui.github.io') addEventListener('load',()=>{ try{ fetch('https://github.com/valdekluik5-ui/Valdek/releases/download/opens/open.txt',{mode:'no-cors',cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'}).catch(()=>{}); }catch(e){} });</script>
 </head><body>
 <style>
 /* Layout: one-screen phone app under a night sky; plum ground, rose and candle-gold light, bottom tab bar. Deliberately single dark look. */
